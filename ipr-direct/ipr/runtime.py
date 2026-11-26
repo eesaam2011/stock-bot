@@ -39,14 +39,22 @@ class DirectEvidence(EvidenceAdapter):
   return super().revoke(reason)
  def recover(self,now):
   ok=super().recover(now)
+  seed=getattr(self,'preopen_seed',None)
+  if seed is not None:seed.note_recovery(ok,self.report)
   bad=self.report.get('quarantine',{});counts={}
   for why in bad.values():counts[why]=counts.get(why,0)+1
   sample=[{'symbol':s,'reason':bad[s],'live_bars':self.proof.live_count(s,now),'live_bars_stored':self.proof.stored_count(s)} for s in sorted(bad)[:5]]
   print(json.dumps({'quarantine_reason_counts':counts,'quarantine_sample':sample,'stage':'TRANSPORT_TRUSTED' if ok else 'RECOVERY_PENDING','at':self.wall().isoformat(),'reason':self.report.get('reason'),'good_symbols':len(self.report.get('good',{})),'quarantined_symbols':len(bad),'TRADE_completeness':'UNKNOWN'}),flush=True)
   return ok
 class DirectRuntime(EvidenceRuntime):
+ def received(self,msg,received):
+  super().received(msg,received)
+  seed=getattr(self,'preopen_seed',None)
+  if seed is not None:seed.note_bar(self,msg,received)
  def acknowledged(self):
   super().acknowledged()
+  seed=getattr(self,'preopen_seed',None)
+  if seed is not None:seed.note_ack(self)
   print(json.dumps({'stage':'SUBSCRIPTION_ACK','at':self.wall().isoformat(),'connection':self.c.connection,'revision':self.c.revision,'BAR_confirmed':len(self.c.bar),'TRADE_confirmed':len(self.c.trade),'statuses_ACK_proven':True}),flush=True)
  def checkpoint(self,why):
   super().checkpoint(why)
@@ -155,6 +163,23 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
  r.failure=getattr(r,'failure',None) or FirstFailure()
  sender=Sender(r,redis,env);floats=FloatReader(env,requests.get);news=BatchNews(env,requests.post);selection=Selection();scan_diagnostics=ScanDiagnostics()
  print(json.dumps({'stage':'GUARD_BOOT_CLAIMED','boot':r.boot_number,'max_boots':4,'mode':'TELEGRAM_ALERTS_ONLY'}),flush=True)
+ from .review_flags import PREOPEN_SEED_ENABLED
+ seed=None
+ if PREOPEN_SEED_ENABLED and bundle['market']:
+  from .preopen_seed import PreopenSeed
+  seed=PreopenSeed(bundle['market'],r.wall);r.preopen_seed=seed;r.a.preopen_seed=seed
+ async def prepare_seed():
+  while not r.stop.is_set() and r.wall()<seed.cutoff:
+   delay=(seed.start-r.wall()).total_seconds()
+   if delay<=0 and state['ready'] and r.auth and not r.c.failed and not r.c.inflight:
+    await asyncio.to_thread(seed.attempt,r,bundle,state['history']['features'],floats,BatchNews(env,requests.post),selection)
+    break
+   await pause(r.stop,min(30,max(.25,delay)))
+  if seed.at is None and r.wall()>=seed.cutoff:seed.report('WINDOW_CLOSED')
+  if seed.at is not None:
+   await pause(r.stop,max(0,(seed.release-r.wall()).total_seconds()))
+   if not r.stop.is_set():seed.hold()
+  await r.stop.wait()
  async def prepare():
   from r9core.chain import EvidenceRecordTooLarge,ChainFailure
   def work():
@@ -221,12 +246,16 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
       with timings.phase('needs'):
        with p._decision_lock:needs=r.a.bridge.needs(recovery_symbols=r.a.barrier.persisted_R)
       with timings.phase('selection'):
-       blocked=bool(r.c.desired_bar) and (bool(r.c.inflight) or r.recovery_running or bool(r.a.recovering) or not r.a.transport_trusted)
-       previous=set(getattr(selection,'current',set()));selection_now=time.monotonic()
-       last=getattr(selection,'last',None);due=last is None or selection_now-last>=120 or bool(getattr(selection,'pending',set()))
-       target=selection.update(scores,needs.pins,selection_now,blocked=blocked,utc_minute=end.replace(second=0,microsecond=0).isoformat())
-       exclusions.selection(previous,scores,needs.pins,target,blocked,due)
-       r.planner.propose(needs,set(target))
+       seed_policy=getattr(r,'preopen_seed',None)
+       if seed_policy is not None and seed_policy.hold():
+        target=sorted(r.c.desired_bar)
+       else:
+        blocked=bool(r.c.desired_bar) and (bool(r.c.inflight) or r.recovery_running or bool(r.a.recovering) or not r.a.transport_trusted)
+        previous=set(getattr(selection,'current',set()));selection_now=time.monotonic()
+        last=getattr(selection,'last',None);due=last is None or selection_now-last>=120 or bool(getattr(selection,'pending',set()))
+        target=selection.update(scores,needs.pins,selection_now,blocked=blocked,utc_minute=end.replace(second=0,microsecond=0).isoformat())
+        exclusions.selection(previous,scores,needs.pins,target,blocked,due)
+        r.planner.propose(needs,set(target))
       with timings.phase('persistence'):
        save(redis,'scan:'+bundle['session'],{'at':end.isoformat(),'selected':target,'root_symbols':len(bundle['eligible']),'scores':{s:scores[s] for s in target if s in scores},'rth_watermark':volumes.watermark.isoformat(),'linear_approximation':True})
       with timings.phase('reporting'):
@@ -291,7 +320,10 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
  if native_observer is not None:
   from dintegration.native_timing import observe_boundaries
   tasks.append(asyncio.create_task(observe_boundaries(native_observer,r,pause)))
- tasks.extend(asyncio.create_task(after_init(f)) for f in (prepare,scan,native,upkeep,sender.run))
+ async def seed_sender():
+  return await seed.send_when_open(r.stop,sender.run,pause)
+ tasks.extend(asyncio.create_task(after_init(f)) for f in (prepare,scan,native,upkeep,sender.run if seed is None else seed_sender))
+ if seed is not None:tasks.append(asyncio.create_task(after_init(prepare_seed)))
  from .review_flags import NATIVE_FAILURE_NONFATAL_ENABLED
  if NATIVE_FAILURE_NONFATAL_ENABLED:
   from .native_resilience import watch_native_health
