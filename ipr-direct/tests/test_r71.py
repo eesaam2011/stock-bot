@@ -16,6 +16,10 @@ class Sim:
 
 def nested(name,env):
  # Run exactly the shipped run.scan/run.metrics AST with synthetic outer dependencies.
+ if name=='metrics':
+  env.setdefault('p',NS())
+  env.setdefault('asyncio',asyncio)
+  env.setdefault('metadata_reporter',NS(tick=lambda *_:None))
  path=Path(__file__).resolve().parents[1]/'ipr/runtime.py'
  module=ast.parse(path.read_text());run=next(n for n in module.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='run')
  node=copy.deepcopy(next(n for n in run.body if isinstance(n,ast.AsyncFunctionDef) and n.name==name))

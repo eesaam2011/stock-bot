@@ -21,17 +21,19 @@ class ActiveTradeChronologicalReconciler:
         self.lua=ProductionRedisLua(redis_client);self.now_fn=now_fn or (lambda:datetime.now(UTC))
 
     def _state(self,t):
+        from ipr.display_levels import monitoring_prices
         pre=t.get("pre_halt_state")
-        return TradeState(t["state"],float(t["entry_alert_price"]),float(t["structural_stop"]),float(t["t1"]),float(t["t2"]),parse_ts(t["monitoring_deadline"]),pre)
+        return TradeState(t["state"],*monitoring_prices(t),parse_ts(t["monitoring_deadline"]),pre)
 
     def _events(self,t,start,end):
+        from ipr.price_policy import missing_metadata_stop_allowed,trade_price_allowed,trigger_metadata
         trades=self.rest.trades(t["symbol"],start,end)
         bars=self.rest.native_1m_gap(t["symbol"],start,end)
         ev=[];seq=0
         for x in trades:
             ts=x.get("t");price=x.get("p")
             if ts is None or price is None:continue
-            ev.append(MarketEvent("TRADE",parse_ts(ts),seq,float(price),True));seq+=1
+            ev.append(MarketEvent("TRADE",parse_ts(ts),seq,float(price),trade_price_allowed(x),trigger_metadata(x),missing_metadata_stop_allowed(x)));seq+=1
         for b in bars:
             ts=b.get("t");close=b.get("c")
             if ts is None or close is None:continue
@@ -48,22 +50,58 @@ class ActiveTradeChronologicalReconciler:
         terminals={x for x in outcomes if x!="NONTERMINAL"}
         return len(terminals)>1
 
-    def _commit(self,expected,new_state,event_name,event_ts,breach_price=None):
+    def _commit(self,expected,new_state,event_name,event_ts,breach_price=None,market_event=None):
         generation=int(self.r.get(self.lua.generation_key) or 0)
         new=dict(expected);new["state"]=new_state;new["updated_at"]=event_ts.isoformat();new["leader_generation"]=generation;new["worker_instance_id"]=self.worker_id
         et=EVENT_MAP[event_name];eid=trade_event_id(et,expected["trade_id"])
         out=base_record("outbox",expected["session"],expected["symbol"],"PENDING",event_ts.isoformat())
         payload={"trade_id":expected["trade_id"],"event":event_name,"event_ts":event_ts.isoformat(),"recovered":True}
+        if market_event is not None and market_event.kind == "TRADE":
+            payload.update(market_trade_time_utc=event_ts.astimezone(UTC).isoformat(),
+                           market_trade_price=market_event.price,
+                           trigger_metadata=market_event.metadata)
         if breach_price is not None:payload["first_observed_breach_price"]=breach_price
         out.update(event_id=eid,event_type=et,payload=payload,attempt_count=0,leader_generation=generation)
         validate_record(new);validate_record(out)
         self.lua.atomic_trade_event(self.worker_id,key_trade(expected["trade_id"]),canonical_json(expected),canonical_json(new),key_outbox(eid),canonical_json(out))
         return new
 
+    def _reconcile_managed(self, trade, start, now):
+        from ipr.managed_position import expire, observe_trade, position_from_record
+        from ipr.managed_trade_event import commit
+
+        current = trade
+        position = position_from_record(trade, deadline=parse_ts(trade["monitoring_deadline"]))
+        for event in self._events(trade, start, min(now, position.deadline)):
+            if event.kind != "TRADE" or not start <= event.event_ts < position.deadline:
+                continue
+            if position.last_at is not None and event.event_ts <= position.last_at:
+                continue
+            position, alerts = observe_trade(position, event.event_ts, event.price,
+                                             eligible=event.eligible, stop_only=event.stop_only)
+            if alerts:
+                generation = int(self.r.get(self.lua.generation_key) or 0)
+                current = commit(self.lua, self.r, self.worker_id, generation,
+                                 current, position, alerts, event.event_ts, event.price, recovered=True, metadata=event.metadata)
+                if position.closed:
+                    break
+        position, alerts = expire(position, now)
+        if alerts:
+            generation = int(self.r.get(self.lua.generation_key) or 0)
+            current = commit(self.lua, self.r, self.worker_id, generation,
+                             current, position, alerts, now, None, recovered=True)
+        return {"ambiguous": False, "state": current["state"], "trade": current}
+
     def reconcile(self,trade):
         if trade["state"]=="HALTED_ACTIVE":return {"ambiguous":True,"reason":"HALTED_ACTIVE_REQUIRES_STATUS_RECONCILIATION"}
         start=parse_ts(trade.get("updated_at") or trade.get("entry_alert_sent_at"))
-        now=self.now_fn();events=self._events(trade,start,now);state=self._state(trade);current=dict(trade)
+        now=self.now_fn()
+        from ipr.managed_trade_event import enabled
+        if enabled(trade):
+            if trade["state"] in TERMINAL:
+                return {"ambiguous": False, "state": trade["state"], "trade": trade}
+            return self._reconcile_managed(trade, start, now)
+        events=self._events(trade,start,now);state=self._state(trade);current=dict(trade)
         for _,g in groupby(events,key=lambda e:e.event_ts):
             group=list(g)
             if self._group_ambiguous(state,group):
@@ -72,7 +110,7 @@ class ActiveTradeChronologicalReconciler:
                 ns,evt=apply_event(state,e)
                 if evt!=MonitorEvent.NONE:
                     if evt in {MonitorEvent.HALT,MonitorEvent.RESUME}:return {"ambiguous":True,"reason":"STATUS_EVENT_REQUIRES_STATUS_STREAM"}
-                    current=self._commit(current,ns.state,evt.value,e.event_ts,e.price if evt==MonitorEvent.STOP else None)
+                    current=self._commit(current,ns.state,evt.value,e.event_ts,e.price if evt==MonitorEvent.STOP else None,e)
                     state=ns
                     if state.state in TERMINAL:return {"ambiguous":False,"state":state.state,"trade":current}
                 else:state=ns

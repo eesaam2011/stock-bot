@@ -171,6 +171,9 @@ class BoundaryRecords(unittest.TestCase):
         r=bare(Memory())
         with self.assertRaisesRegex(rio.RecoveryReadFailed,'RECOVERY_MEMBERSHIP_SCOPE_UNCAPTURED'):r.records('unknown','unknown')
 
+@patch("ipr.review_flags.RECOVERY_IGNORE_EMPTY_OPPORTUNITY_TIMERS_ENABLED", False)
+@patch("ipr.review_flags.RECOVERY_ALLOW_UNRELATED_STATUS_CHANGES_ENABLED", False)
+@patch("ipr.review_flags.SIP_ELIGIBLE_PRICE_ONLY_ENABLED", False)
 class BoundaryIntegration(unittest.TestCase):
     def test_seven_checkpoints_21_to_6_SCAN_MGET_unchanged(self):
         off,wo,ro=integration(False);on,wn,rn=integration(True)
@@ -195,9 +198,84 @@ class BoundaryIntegration(unittest.TestCase):
     def test_final_hot_state_guard_still_rejects(self):
         f,w,result=integration(reason='RECOVERY_HOT_STATE_CHANGED')
         self.assertFalse(result);self.assertEqual(f.a.report['reason'],'RECOVERY_HOT_STATE_CHANGED')
+    def test_unrelated_status_change_keeps_live_halt(self):
+        flag='RECOVERY_ALLOW_UNRELATED_STATUS_CHANGES_ENABLED'
+        def halt(f,wire):
+            f.a.bridge.p.on_status({'S':'UNRELATED','sc':'H'})
+        with patch.object(review_flags,flag,True):
+            f,_,result=integration(mutate=halt)
+        self.assertTrue(result,f.a.report)
+        self.assertIn('UNRELATED',f.a.bridge.p.halted)
+        f,_,result=integration(mutate=halt)
+        self.assertFalse(result)
+        self.assertEqual(f.a.report['reason'],'RECOVERY_HOT_STATE_CHANGED')
+
+    def test_status_change_with_opportunity_or_trade_still_cancels(self):
+        flag='RECOVERY_ALLOW_UNRELATED_STATUS_CHANGES_ENABLED'
+        def halt(f,wire):
+            f.a.bridge.p.on_status({'S':'X','sc':'H'})
+        with patch.object(review_flags,flag,True):
+            for case in ({'live_opp':True},{'live_trade':True}):
+                with self.subTest(case=case):
+                    f,_,result=integration(mutate=halt,**case)
+                    self.assertFalse(result)
+                    self.assertEqual(f.a.report['reason'],'RECOVERY_HOT_STATE_CHANGED')
+
+    def test_status_change_with_recovery_reference_is_protected(self):
+        from types import SimpleNamespace
+
+        flag = 'RECOVERY_ALLOW_UNRELATED_STATUS_CHANGES_ENABLED'
+        baseline = dict.fromkeys(('_entry_opportunities', '_active_by_symbol',
+                                  '_entry_uncertain', '_structure_watch_symbols'), frozenset())
+        baseline['halted'] = frozenset()
+        live = SimpleNamespace(**{**baseline, 'halted': {'REFERENCED'}})
+        run = SimpleNamespace(
+            a=SimpleNamespace(bridge=SimpleNamespace(p=live)),
+            baseline=baseline, private=SimpleNamespace(**baseline),
+            required_pins=set(), old_R=set(), old_recovery={'REFERENCED'},
+            needs_R=set(), needs_U=set(), observed_case_symbols=set(),
+        )
+        with patch.object(review_flags, flag, True):
+            self.assertFalse(rio.RecoveryRun.unrelated_status_changes(run))
+            run.old_recovery.clear()
+            self.assertTrue(rio.RecoveryRun.unrelated_status_changes(run))
+        with patch.object(review_flags, flag, False):
+            self.assertFalse(rio.RecoveryRun.unrelated_status_changes(run))
+
+    def test_unrelated_resume_keeps_live_removal_for_all_resume_codes(self):
+        flag='RECOVERY_ALLOW_UNRELATED_STATUS_CHANGES_ENABLED'
+        for code in ('3','Q','T'):
+            with self.subTest(code=code):
+                def resume(f,wire):
+                    f.a.bridge.p.on_status({'S':'UNRELATED','sc':code})
+                original_ready=ready
+                def ready_with_halt():
+                    f=original_ready()
+                    f.a.bridge.p.on_status({'S':'UNRELATED','sc':'H'})
+                    return f
+                with patch(__name__+'.ready',side_effect=ready_with_halt), patch.object(review_flags,flag,True):
+                    f,_,result=integration(mutate=resume)
+                self.assertTrue(result,f.a.report)
+                self.assertNotIn('UNRELATED',f.a.bridge.p.halted)
     def test_final_timer_guard_still_rejects(self):
         f,w,result=integration(reason='RECOVERY_TIMER_CHANGED')
         self.assertFalse(result);self.assertEqual(f.a.report['reason'],'RECOVERY_TIMER_CHANGED')
+    def test_empty_opportunity_timer_is_ignored_only_at_successful_publish(self):
+        flag='RECOVERY_IGNORE_EMPTY_OPPORTUNITY_TIMERS_ENABLED'
+        with patch.object(review_flags,flag,True):
+            f,w,result=integration(reason='RECOVERY_TIMER_CHANGED')
+        self.assertTrue(result,f.a.report)
+        self.assertEqual(f.a._recovery_io.timers,[])
+
+    def test_empty_timer_switch_preserves_opportunity_and_hot_state_guards(self):
+        flag='RECOVERY_IGNORE_EMPTY_OPPORTUNITY_TIMERS_ENABLED'
+        with patch.object(review_flags,flag,True):
+            f,w,result=integration(live_opp=True,reason='RECOVERY_TIMER_CHANGED')
+            self.assertFalse(result)
+            self.assertEqual(f.a.report['reason'],'RECOVERY_TIMER_CHANGED')
+            f,w,result=integration(reason='RECOVERY_HOT_STATE_CHANGED')
+            self.assertFalse(result)
+            self.assertEqual(f.a.report['reason'],'RECOVERY_HOT_STATE_CHANGED')
     def test_cancellation_during_warmup_still_rejects(self):
         f,w,result=integration(reason='RECOVERY_CANCELLED')
         self.assertFalse(result);self.assertEqual(f.a.report['reason'],'RECOVERY_CANCELLED')
@@ -223,13 +301,16 @@ class BoundaryIntegration(unittest.TestCase):
         with patch.object(review_flags,FLAG,True),patch.object(review_flags,'IPR_RECOVERY_DIAG_ENABLED',True):
             f=ready();clock=Clock();rows=[]
             rec=d.install(f.r,sink=rows.append,clock=clock,wall=clock.wall,start_writer=False);open_window(rec)
-            run=rio.RecoveryRun(f.a,f.a._recovery_io,f.now[0]);run.cancel_reason='RECOVERY_MEMBERSHIP_CHANGED';run.membership_changes={'trade':{'added':2,'removed':1},'opportunity':{'added':0,'removed':0}}
+            run=rio.RecoveryRun(f.a,f.a._recovery_io,f.now[0]);run.cancel_reason='RECOVERY_MEMBERSHIP_CHANGED';run.baseline={name:getattr(f.a.bridge.p,name) for name in d.HOT};run.baseline['halted']=set();f.a.bridge.p.halted.add('CHANGED');run.membership_changes={'trade':{'added':2,'removed':1},'opportunity':{'added':0,'removed':0}}
             try:
                 rec.safe('begin',run);rec.safe('failure',run);rec.safe('end',run);rec.drain()
                 parsed=[json.loads(x) for x in rows];row=next(x for x in parsed if x['stage']=='R1010_DIAG_CANCEL_DETAILS')
                 self.assertEqual(row['reason'],'RECOVERY_MEMBERSHIP_CHANGED');self.assertEqual(row['membership_changes'],run.membership_changes)
+                self.assertIn('halted',row['hot_fields_observed_after_failure'])
             finally:rec.close();d._LOCAL.attempt=None
 
+@patch("ipr.review_flags.RECOVERY_IGNORE_EMPTY_OPPORTUNITY_TIMERS_ENABLED", False)
+@patch("ipr.review_flags.RECOVERY_ALLOW_UNRELATED_STATUS_CHANGES_ENABLED", False)
 class BoundaryDisabledDifferential(unittest.TestCase):
     def test_saved_18_19_20_sequences_base_off_on(self):
         from boundary_replay_support import replay

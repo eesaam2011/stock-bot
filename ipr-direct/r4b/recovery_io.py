@@ -179,6 +179,15 @@ class Coordinator:
                     return None
             return self.original_timer(now)
 
+    def expire_managed_positions(self, now):
+        # Serialize with begin without entering the opportunity timer queue.
+        # A cancelled recovery still requires a fresh canonical snapshot.
+        with self.timer_gate:
+            with self.mutex:
+                if self.active or self.refresh_required or not self.a.transport_trusted:
+                    return
+            self.a.bridge.p.expire_managed_positions(now)
+
     def begin(self):
         with self.timer_gate, self.mutex:
             if self.active:
@@ -235,6 +244,7 @@ class RecoveryRun:
         self.success = False
         self.cancel_reason = None
         self.pending = []
+        self.observed_case_symbols = set()
         self.private = None
         self.resolved_R = []
         self.resolved_U = []
@@ -353,7 +363,7 @@ class RecoveryRun:
         bridge.rest = IOProxy(a.bridge.rest, self, 'rest')
         bridge.recovery_control_lock = None
         bridge.recovery_symbols = set(self.old_recovery)
-        bridge.records = self.records
+        bridge.records = self.case_records
         barrier = copy.copy(a.barrier)
         barrier.bridge = bridge
         from dintegration.stream_proof import StreamProof
@@ -370,23 +380,55 @@ class RecoveryRun:
         barrier.status_source = copy.deepcopy(a.barrier.status_source)
         self.private, self.bridge, self.barrier = p, bridge, barrier
 
-    def validate_hot(self):
+    def validate_hot(self, *, final_publish=False):
         a = self.a
         self.local_current()
-        if any(getattr(a.bridge.p, k) != v for k, v in self.baseline.items()):
+        live = a.bridge.p
+        for name, baseline_value in self.baseline.items():
+            if getattr(live, name) == baseline_value:
+                continue
+            if name == 'halted' and self.unrelated_status_changes():
+                continue
             raise RecoveryCancelled('RECOVERY_HOT_STATE_CHANGED')
         if a.barrier.persisted_R != self.old_R or set(getattr(a.bridge, 'recovery_symbols', ())) != self.old_recovery:
             raise RecoveryCancelled('RECOVERY_PINS_CHANGED')
-        if self.coord.timers:
+        from ipr.review_flags import RECOVERY_IGNORE_EMPTY_OPPORTUNITY_TIMERS_ENABLED
+        ignore_empty_timers = (
+            final_publish
+            and RECOVERY_IGNORE_EMPTY_OPPORTUNITY_TIMERS_ENABLED
+            and not a.bridge.p._entry_opportunities
+            and not self.private._entry_opportunities
+        )
+        if self.coord.timers and not ignore_empty_timers:
             raise RecoveryCancelled('RECOVERY_TIMER_CHANGED')
         # Never erase a new BAR witness received while resolved R was replayed.
         snapshot = a.proof.snapshot()
         if any(snapshot['rows'].get(s, []) != self.proof_baseline['rows'].get(s, []) for s in self.resolved_R):
             raise RecoveryCancelled('RECOVERY_WITNESS_CHANGED')
+        return ignore_empty_timers
+
+    def unrelated_status_changes(self):
+        from ipr.review_flags import RECOVERY_ALLOW_UNRELATED_STATUS_CHANGES_ENABLED
+
+        if not RECOVERY_ALLOW_UNRELATED_STATUS_CHANGES_ENABLED:
+            return False
+        live = self.a.bridge.p
+        baseline_halted = self.baseline['halted']
+        if self.private.halted != baseline_halted:
+            return False
+        protected = (self.required_pins | self.old_R | self.old_recovery |
+                     self.needs_R | self.needs_U | self.observed_case_symbols)
+        for name in ('_entry_opportunities', '_active_by_symbol', '_entry_uncertain',
+                     '_structure_watch_symbols'):
+            protected.update(self.baseline[name], getattr(live, name), getattr(self.private, name))
+        return (live.halted ^ baseline_halted).isdisjoint(protected)
 
     def publish_cases(self):
         a = self.a
+        keep_live_status = self.unrelated_status_changes()
         for name in PUBLISH_FIELDS:
+            if name == 'halted' and keep_live_status:
+                continue
             setattr(a.bridge.p, name, getattr(self.private, name))
         a.barrier.persisted_R = self.barrier.persisted_R
         a.barrier.last, a.barrier.results = self.barrier.last, self.barrier.results
@@ -405,6 +447,19 @@ class RecoveryRun:
         with self.locks(), self.coord.mutex:
             self.validate_hot()
             self.publish_cases()
+
+    def case_records(self, pattern, typ):
+        rows = self.records(pattern, typ)
+        from ipr.review_flags import RECOVERY_ALLOW_UNRELATED_STATUS_CHANGES_ENABLED
+
+        if RECOVERY_ALLOW_UNRELATED_STATUS_CHANGES_ENABLED:
+            relevant_states = {'CONFLUENCE_VALID'} if typ == 'opportunity' else {
+                'ACTIVE_PRE_T1', 'ACTIVE_POST_T1', 'HALTED_ACTIVE',
+            }
+            self.observed_case_symbols.update(
+                row['symbol'] for row in rows if row['state'] in relevant_states
+            )
+        return rows
 
     def records(self, pattern, typ):
         if self.boundary_enumeration:
@@ -617,7 +672,7 @@ class RecoveryRun:
             self.guard()
         with self.locks():
             with self.coord.mutex:
-                self.validate_hot()
+                ignore_empty_timers = self.validate_hot(final_publish=True)
                 if not a.clock_check():
                     raise ClockUnavailable('ROOT_OR_CLOCK_UNPROVEN')
                 a.bridge.publish_preload(history)  # validates its baseline before mutation
@@ -633,6 +688,8 @@ class RecoveryRun:
                 self.coord.active = self.coord.refresh_required = False
                 a._LiveAdapter__trusted = True
                 a.c._set_transport_from_adapter(True, _LIVE_ADAPTER_AUTHORITY)
+                if ignore_empty_timers:
+                    self.coord.timers.clear()
                 self.success = True
         return True
 

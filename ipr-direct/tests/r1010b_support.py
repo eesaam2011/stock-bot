@@ -36,8 +36,11 @@ def fixture(n=500, b_symbols=()):
     if not f.a.recover(f.now[0]):raise AssertionError(f.a.report)
     p=f.a.bridge.p
     f.b_engine_calls=[]
+    f.b_engine_calls_during_untrusted=[]
     def base(s,b,at):
         f.b_engine_calls.append(s)
+        if not f.a.transport_trusted:
+            f.b_engine_calls_during_untrusted.append(s)
         return {'base_ready':s in set(b_symbols),
             'features':dict(opportunity=1.,failure_pressure=0.,demand_efficiency=1.,
                             price_acceptance=1.,volume_acceleration=1.),
@@ -194,7 +197,7 @@ async def flow(duration,overlap=False):
         'attempts':attempts,'attempt_count':len(attempts),'cancellations':cancels,
         'trusted_at_end':f.a.transport_trusted,'untrusted_seconds':elapsed,
         'E_crossings':getattr(native,'result',{}).get('early_core_persisted',0) if native else 0,
-        'new_B_engine_calls_during_untrusted':len(f.b_engine_calls)-(1 if overlap else 0),
+        'new_B_engine_calls_during_untrusted':len(f.b_engine_calls_during_untrusted),
         'native_engine_calls':len(native.ec_calls) if native else 0,
         'new_opportunity_observed': bool(native and f.a.bridge.r.get(key_opportunity(f.a.bridge.p.session,'S001'))),
         'limits':'SIP snapshot consistent at attempt start; no full case_loop/control ACK or real signal threshold model'}

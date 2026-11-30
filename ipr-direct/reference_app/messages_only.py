@@ -95,20 +95,26 @@ class TelegramHTTP:
             connection_factory=HTTPSConnection
         self.connection_factory=connection_factory
     def post(self,text):
+        return self.post_receipt(text)[0]
+
+    def post_receipt(self,text,reply_to=None):
         conn=None
         try:
             import ssl
             conn=self.connection_factory('api.telegram.org',timeout=5,context=ssl.create_default_context())
-            body=json.dumps({'chat_id':self.config.chat_id,'text':text},ensure_ascii=False).encode()
+            payload={'chat_id':self.config.chat_id,'text':text}
+            if reply_to is not None:
+                payload['reply_parameters']={'message_id':reply_to,'allow_sending_without_reply':True}
+            body=json.dumps(payload,ensure_ascii=False).encode()
             conn.request('POST','/bot'+self.config.token+'/sendMessage',body,{'Content-Type':'application/json'})
             response=conn.getresponse();raw=response.read(65537)
-            if len(raw)>65536:return 'UNKNOWN_FINAL'
+            if len(raw)>65536:return 'UNKNOWN_FINAL',None
             data=json.loads(raw)
-            if response.status==200 and data.get('ok') is True and isinstance(data.get('result',{}).get('message_id'),int):return 'SENT'
+            if response.status==200 and data.get('ok') is True and isinstance(data.get('result',{}).get('message_id'),int):return 'SENT',data['result']['message_id']
             # Telegram's explicit ok=false is final here; never auto-retry429/5xx.
-            return 'FAILED_FINAL' if data.get('ok') is False else 'UNKNOWN_FINAL'
+            return ('FAILED_FINAL' if data.get('ok') is False else 'UNKNOWN_FINAL'),None
         except Exception:
-            return 'UNKNOWN_FINAL' # Never include exception URLs, token, body, or chat.
+            return 'UNKNOWN_FINAL',None # Never include exception URLs, token, body, or chat.
         finally:
             if conn is not None:
                 try:conn.close()

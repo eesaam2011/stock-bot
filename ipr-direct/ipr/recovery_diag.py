@@ -277,7 +277,7 @@ class Recorder:
                 scope["window"][1] = self.clock() + TAIL_SECONDS
             reason = run.cancel_reason
             fields = []
-            if reason == "RECOVERY_HOT_STATE_CHANGED":
+            if not run.success:
                 try:
                     for name in HOT:
                         if getattr(run.a.bridge.p, name) != run.baseline[name]:

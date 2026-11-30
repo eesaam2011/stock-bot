@@ -1,3 +1,4 @@
+from unittest.mock import patch
 import unittest,json,tempfile,copy,time
 from datetime import datetime,timezone,timedelta,date
 from pathlib import Path
@@ -97,6 +98,7 @@ class News(unittest.TestCase):
  def test_count_read_only(self):
   n,c,t=self.reader();self.assertEqual(n.count(),30);self.assertEqual(c,[['HLEN','market_radar:news']])
  def test_missing_fails_open_zero(self):self.assertEqual(BatchNews({},lambda *a,**k:None).read('X')['bonus'],0)
+@patch("ipr.review_flags.SIP_ELIGIBLE_PRICE_ONLY_ENABLED", False)
 class Delivery(unittest.TestCase):
  def env(self):
   raw=LuaRedis();lead=leadership(raw,'w');lead.acquire();return raw,lead,Ledger(raw,lead)
@@ -170,7 +172,7 @@ class ParentAndLifecycle(unittest.TestCase):
   from ipr import runtime as rt
   async def go():
    raw=LuaRedis();stopped=asyncio.Event();flags={'ready':False,'history':None,'scan_ok':False}
-   p=NS(expire_entry_opportunities=lambda now:None)
+   p=NS(expire_entry_opportunities=lambda now:None,expire_filtered_positions=lambda now:None)
    ended=[]
    async def life():await asyncio.sleep(.02);ended.append(True);stopped.set()
    r=NS(a=NS(bridge=NS(p=p),transport_trusted=False),boot_number=1,stop=stopped,ingress=None,heavy_window=NS(metrics=lambda:{}),wall=lambda:NOW,notify_cases_changed=lambda:None,revoke=lambda reason:None,run=life)

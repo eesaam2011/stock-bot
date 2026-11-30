@@ -65,6 +65,8 @@ class R103Policy(unittest.TestCase):
         self.assertFalse(any(row['schema'].values()));self.assertFalse(row['price_eligible'])
         self.assertEqual(row['z'],'C');self.assertEqual(row['c'],['@','I'])
 
+@patch("ipr.review_flags.SIP_ELIGIBLE_PRICE_ONLY_ENABLED", False)
+@patch("ipr.review_flags.DISPLAY_CENT_RULE_ENABLED", False)
 class R103Equivalence(unittest.TestCase):
     def setUp(self):self.out=io.StringIO();self.capture=contextlib.redirect_stdout(self.out);self.capture.__enter__()
     def tearDown(self):self.capture.__exit__(None,None,None)

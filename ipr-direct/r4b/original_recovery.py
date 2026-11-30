@@ -59,6 +59,8 @@ def reconcile_trade(bridge,trade,now,guard,status_source=None):
  # The original chronological result has priority. Never replace a legal terminal
  # outcome already determined by the frozen engine with a later OHLC ambiguity.
  result=original.reconcile(trade)
+ from ipr.managed_trade_event import enabled
+ if enabled(trade):return result
  if result.get('state') in TERMINAL and not result.get('ambiguous'):return result
  if result.get('ambiguous') and result.get('reason')!='RECOVERY_PATH_AMBIGUOUS':return result
  # Determine only the existing OHLC ambiguity predicate, never synthesize TRADE prices.

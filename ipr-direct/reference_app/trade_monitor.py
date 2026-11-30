@@ -24,6 +24,8 @@ class MarketEvent:
     sequence:int
     price:float|None=None
     eligible:bool=True
+    metadata:dict|None=None
+    stop_only:bool=False
 
 def apply_event(s:TradeState,e:MarketEvent):
     if s.state in {"CLOSED_STOP","CLOSED_T2","CLOSED_POST_T1_BREAKEVEN_EXIT","MONITORING_EXPIRED","RECOVERY_PATH_AMBIGUOUS"}:

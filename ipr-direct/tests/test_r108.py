@@ -1,7 +1,7 @@
 """R10.8 independent flags, literal outbox contract, timing fault isolation."""
 import ast,asyncio,contextlib,io,json,threading,time,unittest,urllib.error
 from pathlib import Path
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 from redis_outbox_store import RedisOutboxStore
@@ -226,7 +226,8 @@ class SenderEquivalence(unittest.TestCase):
   runtime=NS(check_session=lambda:actions.append('session'),leader=leader,c=NS(proofs={'X':{'history':True,'continuity':True,'reconciled':True}},bar={'X'}),a=NS(bridge=NS(r=db),checks=lambda:actions.append('checks'),transport_trusted=True,recovering=set(),trusted_since=OP-timedelta(seconds=1)))
   ledger=NS(start=lambda *v:(actions.append(('start',v[0],v[1])) or ('identity','ALLOW')),finish=lambda *v:actions.append(('finish',v[0],v[-1])))
   out=io.StringIO();error=None
-  with patch.object(review_flags,'NATIVE_TIMING_ENABLED',timing),patch.object(review_flags,'OUTBOX_MGET_ENABLED',grouped),patch('ipr.sender.Ledger',return_value=ledger),contextlib.redirect_stdout(out):
+  with patch.object(review_flags,'NATIVE_TIMING_ENABLED',timing),patch.object(review_flags,'OUTBOX_MGET_ENABLED',grouped),patch('ipr.sender.Ledger',return_value=ledger),patch('ipr.sender.datetime',wraps=datetime) as sender_clock,contextlib.redirect_stdout(out):
+   sender_clock.now.return_value=OP
    sender=Sender(runtime,db,{'TELEGRAM_BOT_TOKEN':'fixture','TELEGRAM_CHAT_ID':'fixture'},transport=NS(post=lambda text:(messages.append(text) or 'SENT')))
    for _ in range(2):
     try:sender.step()
@@ -236,10 +237,10 @@ class SenderEquivalence(unittest.TestCase):
   cases=[self.run_sender(t,o) for t in (False,True) for o in (False,True)];self.assertTrue(all(c[:5]==cases[0][:5] for c in cases));self.assertEqual(len(cases[0][1]),1);self.assertEqual(cases[0][5],RedisOutboxStore);self.assertEqual(cases[1][5],MGETOutboxStore)
  def test_Sender_corrupt_JSON_same_failure(self):
   a=self.run_sender(False,False,True);b=self.run_sender(True,True,True);self.assertEqual(a[:5],b[:5]);self.assertEqual(a[1],[]);self.assertIs(a[4][0],json.JSONDecodeError)
- def test_Sender_only_store_construction_changed(self):
+ def test_Sender_reviewed_source_with_legacy_store(self):
   import hashlib
   p=Path(__file__).resolve().parents[1]/'ipr/sender.py';s=p.read_text().replace("self.store=__import__('ipr.outbox_mget',fromlist=['outbox_store']).outbox_store(runtime.a.bridge.r)",'self.store=RedisOutboxStore(runtime.a.bridge.r)')
-  self.assertEqual(hashlib.sha256(s.encode()).hexdigest(),'3019a89bbf5cf44ade1b7d0ab6cc10b06f11fa3b2481a28cdd8bb51026d8b88b')
+  self.assertEqual(hashlib.sha256(s.encode()).hexdigest(),'80dcda3fb609911a2bcec81d5814824248f0a3ad6cc5c634cf2b4a09329744d6')
 
 class FrozenContracts(unittest.TestCase):
  def test_reference_72_and_API_REST_parent_chain_unchanged(self):

@@ -454,6 +454,8 @@ class DiagnosticContracts(unittest.TestCase):
         self.assertGreaterEqual(self.rec.observer_errors,0)
 
 
+@patch("ipr.review_flags.RECOVERY_IGNORE_EMPTY_OPPORTUNITY_TIMERS_ENABLED", False)
+@patch("ipr.review_flags.SIP_ELIGIBLE_PRICE_ONLY_ENABLED", False)
 class DifferentialRecovery(unittest.TestCase):
     @patch.object(review_flags,'RECOVERY_BOUNDARY_ENUMERATION_ENABLED',False)
     def test_off_matches_saved_R1010b_recover_business_stdout_and_state_byte_for_byte(self):
@@ -486,8 +488,10 @@ class DifferentialRecovery(unittest.TestCase):
     def test_actual_trade_outbox_order_and_event_times_identical(self):
         # Original case pipeline and atomic Lua execute over the existing memory model.
         # This contract covers recovery of an active trade, not live Sender/network.
-        off,_,_=run_case(False,trade=True)
-        on,_,_=run_case(True,trade=True)
+        with patch("ipr.sender.datetime", wraps=datetime) as sender_clock:
+            sender_clock.now.return_value=datetime(2026, 11, 19, tzinfo=timezone.utc)
+            off,_,_=run_case(False,trade=True)
+            on,_,_=run_case(True,trade=True)
         self.assertEqual(on,off)
         self.assertEqual(len(on['messages']),2)
         self.assertIn('CLOSED_STOP',on['canonical'])
@@ -519,6 +523,7 @@ class DifferentialRecovery(unittest.TestCase):
 if __name__=='__main__':unittest.main()
 
 
+@patch("ipr.review_flags.RECOVERY_IGNORE_EMPTY_OPPORTUNITY_TIMERS_ENABLED", False)
 class BoundaryActivationContracts(unittest.TestCase):
     @patch.object(review_flags,'RECOVERY_BOUNDARY_ENUMERATION_ENABLED',True)
     def test_active_recovery_counts_and_business_state_match_legacy(self):

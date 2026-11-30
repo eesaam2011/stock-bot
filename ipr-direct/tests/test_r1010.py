@@ -10,6 +10,7 @@ import inspect
 import hashlib
 import io
 import json
+import pickle
 import threading
 import time
 import unittest
@@ -17,7 +18,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from ipr import review_flags
-from r4b.recovery_io import install, RecoveryReadFailed, RecoveryRun
+from r4b.recovery_io import HOT_FIELDS, install, RecoveryReadFailed, RecoveryRun
 from r4a.runtime import PipelinePort, RecoveryPort
 from ws_ingress import BoundedWSIngress
 from state_store import base_record, canonical_json, key_trade, key_opportunity, key_outbox
@@ -64,11 +65,15 @@ def state_bytes(f):
     return canonical_json(r.state), canonical_json(pins), canonical_json(f.epochs)
 
 
-class RecoveryIsolation(unittest.TestCase):
+class RecoveryIsolationContracts:
     def setUp(self):
-        self.flag = patch.object(review_flags, 'RECOVERY_IO_OUTSIDE_LOCK_ENABLED', True)
-        self.flag.start()
-        self.addCleanup(self.flag.stop)
+        self.enterContext(patch.multiple(
+            review_flags,
+            RECOVERY_IO_OUTSIDE_LOCK_ENABLED=True,
+            RECOVERY_IGNORE_EMPTY_OPPORTUNITY_TIMERS_ENABLED=self.recovery_flags_enabled,
+            RECOVERY_ALLOW_UNRELATED_STATUS_CHANGES_ENABLED=self.recovery_flags_enabled,
+            SIP_ELIGIBLE_PRICE_ONLY_ENABLED=self.recovery_flags_enabled,
+        ))
 
     def test_real_10s_SCAN_MGET_EVAL_stalls_keep_actual_ingress_running(self):
         async def run():
@@ -77,7 +82,7 @@ class RecoveryIsolation(unittest.TestCase):
                 f = ready()
                 add_trade(f)
                 if name == 'eval':
-                    f.src.ts = [{'t': OP.isoformat(), 'p': 9.4}]
+                    f.src.ts = [{'t': OP.isoformat(), 'p': 9.4, 'c': ['@'], 'z': 'C'}]
                 entered, release = threading.Event(), threading.Event()
                 original = getattr(f.a.bridge.r, name)
                 row = {'f': f, 'entered': entered, 'release': release, 'errors': [], 'start': None}
@@ -138,7 +143,7 @@ class RecoveryIsolation(unittest.TestCase):
     def test_all_recovery_I_O_and_leadership_reads_outside_both_live_locks(self):
         f = ready()
         add_trade(f)
-        f.src.ts = [{'t': OP.isoformat(), 'p': 9.4}]
+        f.src.ts = [{'t': OP.isoformat(), 'p': 9.4, 'c': ['@'], 'z': 'C'}]
         seen = []
         for target, name in ((f.a.bridge.r, 'scan'), (f.a.bridge.r, 'mget'), (f.a.bridge.r, 'get'),
                              (f.a.bridge.r, 'eval'), (f.a.bridge.leadership, 'require_current'),
@@ -219,9 +224,12 @@ class RecoveryIsolation(unittest.TestCase):
                 f.a.bridge.p.expire_entry_opportunities(f.now[0] + timedelta(seconds=1))
             return result
         f.a.checkpoint.append_epoch = append
-        self.assertFalse(perform(f))
-        self.assertFalse(f.a.transport_trusted)
-        self.assertEqual(f.a.report['reason'], 'RECOVERY_TIMER_CHANGED')
+        self.assertEqual(perform(f), self.recovery_flags_enabled, f.a.report)
+        self.assertEqual(f.a.transport_trusted, self.recovery_flags_enabled)
+        if self.recovery_flags_enabled:
+            self.assertEqual(f.a._recovery_io.timers, [])
+        else:
+            self.assertEqual(f.a.report['reason'], 'RECOVERY_TIMER_CHANGED')
 
     def test_hot_state_changed_during_IO_not_overwritten(self):
         f = ready()
@@ -231,9 +239,11 @@ class RecoveryIsolation(unittest.TestCase):
             f.a.bridge.p.halted.add('Y')
             return value
         f.src.warmup = warm
-        self.assertFalse(perform(f))
+        self.assertEqual(perform(f), self.recovery_flags_enabled, f.a.report)
         self.assertEqual(f.a.bridge.p.halted, {'Y'})
-        self.assertFalse(f.a.transport_trusted)
+        self.assertEqual(f.a.transport_trusted, self.recovery_flags_enabled)
+        if not self.recovery_flags_enabled:
+            self.assertEqual(f.a.report['reason'], 'RECOVERY_HOT_STATE_CHANGED')
 
     def test_missing_scanned_key_is_failure_not_empty_inventory(self):
         f = ready()
@@ -275,9 +285,11 @@ class RecoveryIsolation(unittest.TestCase):
     def test_SCAN_failure_does_not_replace_existing_pins(self):
         f = ready()
         f.a.barrier.persisted_R.add('X')
+        pinned_before = state_bytes(f)[1]
         f.a.bridge.r.scan = lambda **kw: (_ for _ in ()).throw(TimeoutError('fixture-do-not-print-secret'))
         self.assertFalse(perform(f))
         self.assertEqual(f.a.barrier.persisted_R, {'X'})
+        self.assertEqual(state_bytes(f)[1], pinned_before)
         self.assertNotIn('fixture-do-not-print-secret', json.dumps(f.a.report))
 
     def test_MGET_failure_keeps_trust_down(self):
@@ -297,14 +309,20 @@ class RecoveryIsolation(unittest.TestCase):
     def test_CAS_conflict_never_publishes_private_hot_state(self):
         f = ready()
         t = add_trade(f)
-        f.src.ts = [{'t': OP.isoformat(), 'p': 9.4}]
+        f.src.ts = [{'t': OP.isoformat(), 'p': 9.4, 'c': ['@'], 'z': 'C'}]
         original = f.a.bridge.r.eval
+        pipeline = f.a.bridge.p
+        live_before = {name: pickle.dumps(getattr(pipeline, name)) for name in HOT_FIELDS}
+        snapshots = []
         def conflict(script, n, *args):
             if "local trade=KEYS[2]" in script:
+                snapshots.append({name: pickle.dumps(getattr(pipeline, name)) for name in HOT_FIELDS})
                 return -20
             return original(script, n, *args)
         f.a.bridge.r.eval = conflict
         self.assertFalse(perform(f))
+        self.assertEqual(snapshots, [live_before])
+        self.assertEqual({name: pickle.dumps(getattr(pipeline, name)) for name in HOT_FIELDS}, live_before)
         self.assertEqual(f.a.bridge.r.get(key_trade('t')), canonical_json(t))
         self.assertFalse(f.a.bridge.p._active_by_symbol)
         self.assertIsNone(f.a.bridge.r.get(key_outbox('STOP:t')))
@@ -312,7 +330,7 @@ class RecoveryIsolation(unittest.TestCase):
     def test_unknown_commit_re_read_is_idempotent_no_duplicate_outbox(self):
         f = ready()
         add_trade(f)
-        f.src.ts = [{'t': OP.isoformat(), 'p': 9.4}]
+        f.src.ts = [{'t': OP.isoformat(), 'p': 9.4, 'c': ['@'], 'z': 'C'}]
         original = f.a.bridge.r.eval
         lost = []
         def unknown(script, n, *args):
@@ -413,7 +431,7 @@ class RecoveryIsolation(unittest.TestCase):
         # They cannot be rolled back. Only the hot-cache/trust publish is cancelled.
         f = ready()
         add_trade(f)
-        f.src.ts = [{'t': OP.isoformat(), 'p': 9.4}]
+        f.src.ts = [{'t': OP.isoformat(), 'p': 9.4, 'c': ['@'], 'z': 'C'}]
         original = f.a.bridge.r.eval
         def eval(script, n, *args):
             result = original(script, n, *args)
@@ -493,8 +511,16 @@ class RecoveryIsolation(unittest.TestCase):
         f.a.bridge.p._entry_uncertain.add('Y')
         before = copy.deepcopy(f.a.bridge.p._entry_uncertain)
         f.a.bridge.r.set(key_trade('bad'), '{}')
+        pipeline = f.a.bridge.p
+        def snapshot():
+            return {name: pickle.dumps(getattr(pipeline, name)) for name in HOT_FIELDS}
+
+        live_before = snapshot()
+        canonical_before = state_bytes(f)[0]
         self.assertFalse(perform(f))
-        self.assertEqual(f.a.bridge.p._entry_uncertain, before)
+        self.assertEqual(snapshot(), live_before)
+        self.assertEqual(state_bytes(f)[0], canonical_before)
+        self.assertEqual(pipeline._entry_uncertain, before)
 
     def test_original_reference_timer_used_on_private_pipeline(self):
         from production_pipeline import ProductionDecisionPipeline
@@ -586,6 +612,14 @@ class RecoveryIsolation(unittest.TestCase):
         evidence = next(x for x in f.epochs if x.get('kind') == 'B_EVIDENCE_READY')
         self.assertEqual(len(evidence['proof']['rows']['X']), 2)
         self.assertEqual(f.a.proof.stored_count('X'), 2)
+
+
+class RecoveryIsolation(RecoveryIsolationContracts, unittest.TestCase):
+    recovery_flags_enabled = False
+
+
+class RecoveryIsolationEnabled(RecoveryIsolationContracts, unittest.TestCase):
+    recovery_flags_enabled = True
 
 
 class RecoveryEquivalence(unittest.TestCase):

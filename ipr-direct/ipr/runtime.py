@@ -299,12 +299,27 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
  async def upkeep():
   while not r.stop.is_set():
    await asyncio.to_thread(p.expire_entry_opportunities,r.wall());r.notify_cases_changed()
+   from ipr.review_flags import DISPLAY_CENT_RULE_ENABLED
+   if DISPLAY_CENT_RULE_ENABLED:
+    coordinator=getattr(r.a,'_recovery_io',None)
+    if coordinator is not None:
+     await asyncio.to_thread(coordinator.expire_managed_positions,r.wall())
+    elif r.a.transport_trusted:
+     await asyncio.to_thread(p.expire_managed_positions,r.wall())
+   from ipr.review_flags import MINIMUM_STOP_WIDTH_FILTER_ENABLED
+   if MINIMUM_STOP_WIDTH_FILTER_ENABLED:
+    await asyncio.to_thread(p.expire_filtered_positions,r.wall())
    gate.expire() # SCAN_VALIDITY_SECONDS=150; per-scan freshness stays 60 seconds.
    await pause(r.stop,1.)
+ from ipr.review_flags import SIP_METADATA_DIAGNOSTICS_ENABLED
+ from ipr.price_policy import MetadataReporter
+ metadata_reporter=MetadataReporter(p,lambda row:print(json.dumps(row),flush=True)) if SIP_METADATA_DIAGNOSTICS_ENABLED else None
  async def metrics():
   from ipr.telemetry_safe import call as observe
+  from ipr.review_flags import SIP_METADATA_DIAGNOSTICS_ENABLED
   while not r.stop.is_set():
-   print(json.dumps({'stage':'IPR_METRICS','at':r.wall().isoformat(),'resource':measure.sample(),'ws_ingress':r.ingress.snapshot() if r.ingress else None,'trusted':r.a.transport_trusted,'prep_ready':state['ready'],'scan_ok':state['scan_ok'],'turnover':selection.metrics(),'heavy_window':r.heavy_window.metrics(),'scan':scan_diagnostics.snapshot(),'scan_gate':state['_scan_gate'].snapshot() if '_scan_gate' in state else None,'scan_gate_blocked':state['_blocked_trades'].snapshot() if '_blocked_trades' in state else None,'rest_lock':getattr(getattr(r,'api',None),'lock_metrics',lambda:{})(),'scan_timing':getattr(getattr(r,'scan_timings',None),'snapshot',lambda:None)(),'entry_price_shadow':observe(getattr(r,'price_shadow',None),'safe','snapshot'),'evidence_chain':getattr(getattr(r,'state',None),'metrics',lambda:None)(),'invalidation_repeats':dict(getattr(r.a,'invalidation_counts',{}))}),flush=True)
+   if SIP_METADATA_DIAGNOSTICS_ENABLED:metadata_reporter.tick(r.wall(),asyncio.get_running_loop().time())
+   print(json.dumps({'stage':'IPR_METRICS','at':r.wall().isoformat(),'resource':measure.sample(),'ws_ingress':r.ingress.snapshot() if r.ingress else None,'trusted':r.a.transport_trusted,'prep_ready':state['ready'],'scan_ok':state['scan_ok'],'turnover':selection.metrics(),'heavy_window':r.heavy_window.metrics(),'scan':scan_diagnostics.snapshot(),'scan_gate':state['_scan_gate'].snapshot() if '_scan_gate' in state else None,'scan_gate_blocked':state['_blocked_trades'].snapshot() if '_blocked_trades' in state else None,'rest_lock':getattr(getattr(r,'api',None),'lock_metrics',lambda:{})(),'scan_timing':getattr(getattr(r,'scan_timings',None),'snapshot',lambda:None)(),'sip_metadata_counts':dict(getattr(p,'_sip_metadata_counts',{})) if SIP_METADATA_DIAGNOSTICS_ENABLED else {},'entry_price_shadow':observe(getattr(r,'price_shadow',None),'safe','snapshot'),'evidence_chain':getattr(getattr(r,'state',None),'metrics',lambda:None)(),'invalidation_repeats':dict(getattr(r.a,'invalidation_counts',{}))}),flush=True)
    await pause(r.stop,60.)
  import signal
  loop=asyncio.get_running_loop()
@@ -335,6 +350,7 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
   for t in tasks:t.cancel()
   try:await close_tasks(tasks,r.failure,60.)
   finally:
+   if metadata_reporter is not None:metadata_reporter.report(r.wall(),r.exit_reason)
    if shadow is not None:
     try:shadow.close()
     except BaseException:pass

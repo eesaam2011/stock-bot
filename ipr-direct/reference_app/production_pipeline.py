@@ -372,7 +372,23 @@ class ProductionDecisionPipeline:
   self.raw_trade_messages_received = getattr(self,"raw_trade_messages_received",0) + 1
   price=msg.get("p");ts=msg.get("t")
   if price is None or ts is None:return
-  tr=SIPTrade(float(price),dt(ts),received_at,int(msg.get("_seq",0)),True)
+  from ipr.price_policy import (
+   metadata_issue, missing_metadata_stop_allowed, trade_price_allowed, trigger_metadata,
+  )
+  from ipr.review_flags import SIP_METADATA_DIAGNOSTICS_ENABLED
+  if SIP_METADATA_DIAGNOSTICS_ENABLED:
+   if not hasattr(self,"_sip_metadata_counts"):self._sip_metadata_counts=Counter()
+   self._sip_metadata_counts["TOTAL"]+=1
+   missing=[field for field in ("c","z") if field not in msg]
+   issue=metadata_issue(msg)
+   if missing or issue in {"CONDITION_OUTSIDE_POLICY","KNOWN_NON_PRICE_CONDITION"}:
+    import json
+    self._sip_metadata_counts[issue]+=1
+    print(json.dumps({"stage":"SIP_METADATA_OBSERVATION","symbol":symbol,"price":price,
+                      "size":msg.get("s"),"missing":missing,"c":msg.get("c"),
+                      "z":msg.get("z"),"reason":issue}),flush=True)
+  tr=SIPTrade(float(price),dt(ts),received_at,int(msg.get("_seq",0)),trade_price_allowed(msg),trigger_metadata(msg),
+              missing_metadata_stop_allowed(msg))
   if allow_decision and not self.signal_gate.window_reason(received_at) and symbol in self._entry_opportunities:
    cutoff=received_at-timedelta(seconds=self.entry_trade_buffer_seconds)
    xs=self.trades.setdefault(symbol,[])
@@ -384,6 +400,7 @@ class ProductionDecisionPipeline:
   else:
    self.trades.pop(symbol,None)
   self._monitor_trade(symbol,tr)
+  self._observe_filtered_positions("trade",symbol,tr)
  @synchronized
  def on_status(self,msg):
   symbol=msg.get("S");code=str(msg.get("sc",""))
@@ -449,7 +466,48 @@ class ProductionDecisionPipeline:
   if risk.status!=RiskStatus.APPROVED:
    self._entry_exit(symbol,now,risk.status.value)
    self._terminal_opportunity(symbol,opp,now,"ENTRY_REJECTED",risk.status.value);return
+  from ipr.review_flags import DISPLAY_CENT_RULE_ENABLED
+  levels=None
+  if DISPLAY_CENT_RULE_ENABLED:
+   from ipr.display_levels import calculate_display_levels
+   raw_levels={"entry":ed.entry_alert_price,"stop":risk.structural_stop,"t1":risk.t1,"t2":risk.t2}
+   try:
+    levels=calculate_display_levels(**raw_levels)
+    detail="MIN_RISK_OR_LEVEL_ORDER" if not levels.admissible else None
+   except ValueError as exc:
+    detail=str(exc)
+   if detail is not None:
+    import json
+    reason="ENTRY_REJECTED_DISPLAY_CENT_RULE"
+    print(json.dumps({"stage":reason,"symbol":symbol,"utc":now.isoformat(),
+                      "opid":opp.get("event_id"),"reason":detail,"raw_levels":raw_levels,
+                      "display_levels_cents":vars(levels) if levels is not None else None,
+                      "risk_cents":levels.risk if levels is not None else None}),flush=True)
+    self._entry_exit(symbol,now,reason)
+    self._terminal_opportunity(symbol,opp,now,"ENTRY_REJECTED",reason);return
+  from ipr.review_flags import MINIMUM_STOP_WIDTH_FILTER_ENABLED
+  if MINIMUM_STOP_WIDTH_FILTER_ENABLED:
+   from ipr.stop_width import passes_minimum_stop_width
+   if not passes_minimum_stop_width(ed.entry_alert_price,risk.structural_stop):
+    from constants import MONITORING_HORIZON_SECONDS
+    reason="ENTRY_FILTERED_STOP_WIDTH"
+    self._entry_exit(symbol,now,reason)
+    self._terminal_opportunity(symbol,opp,now,"ENTRY_REJECTED",reason)
+    raw={"entry":ed.entry_alert_price,"stop":risk.structural_stop,"t1":risk.t1,"t2":risk.t2}
+    opid=opp.get("event_id") or opp.get("opportunity_id") or opp["entry_trigger_ts"]
+    self._observe_filtered_positions("add",symbol,opid,now,raw,levels,MONITORING_HORIZON_SECONDS)
+    return
   new,trade,out=EntryCommitBuilder(self.leadership).build(opp,risk,ed.entry_alert_price,now)
+  out["payload"].update(opid=opp.get("event_id") or opp.get("opportunity_id"),
+                        market_trade_time_utc=ed.trade_ts.astimezone(UTC).isoformat(),
+                        market_trade_price=ed.entry_alert_price,
+                        trigger_metadata=ed.trade_metadata)
+  trade["opid"]=out["payload"]["opid"]
+  if levels is not None:
+   displayed={"entry":levels.entry,"stop":levels.stop,"buy_limit":levels.buy_limit,
+              "t1":levels.t1,"t2":levels.t2}
+   trade["display_levels_cents"]=displayed
+   out["payload"]["display_levels_cents"]=displayed
   new,trade,out=stamp(new),stamp(trade),stamp(out)
   self.lua.atomic_entry(self.worker_id,key_opportunity(self.session,symbol),canonical_json(opp),canonical_json(new),key_trade(trade["trade_id"]),canonical_json(trade),f"operational_priority_radar:v1:outbox:{out['event_id']}",canonical_json(out))
   self._entry_opportunities.pop(symbol,None);self.trades.pop(symbol,None);self.bars.pop(symbol,None)
@@ -468,28 +526,87 @@ class ProductionDecisionPipeline:
  def _active(self,symbol):
   # Hot path: canonical active state is mirrored in memory after recovery/atomic commits.
   return self._active_by_symbol.get(symbol)
- def _commit_trade(self,t,ns,evt,ts,price=None):
+ def _commit_trade(self,t,ns,evt,ts,price=None,metadata=None):
   et={"T1":"T1","T2":"T2","STOP":"STOP","POST_T1_EXIT":"POST_T1_EXIT","MONITORING_EXPIRED":"FINAL"}.get(evt.value)
   if not et:return
   new=dict(t);new["state"]=ns.state;new["updated_at"]=ts.isoformat()
   tok=self.leadership.require_current();new["leader_generation"]=tok.leader_generation;new["worker_instance_id"]=tok.worker_instance_id
   eid=trade_event_id(et,t["trade_id"]);out=base_record("outbox",t["session"],t["symbol"],"PENDING",ts.isoformat())
   payload={"trade_id":t["trade_id"],"event":evt.value,"event_ts":ts.isoformat()}
+  if metadata is not None:
+   payload.update(market_trade_time_utc=ts.astimezone(UTC).isoformat(),
+                  market_trade_price=price,trigger_metadata=metadata)
   if evt==MonitorEvent.STOP:payload["first_observed_breach_price"]=price
   out.update(event_id=eid,event_type=et,payload=payload,attempt_count=0,leader_generation=tok.leader_generation)
   new,out=stamp(new),stamp(out)
   self.lua.atomic_trade_event(self.worker_id,key_trade(t["trade_id"]),canonical_json(t),canonical_json(new),f"operational_priority_radar:v1:outbox:{eid}",canonical_json(out))
   if new["state"] in {"ACTIVE_PRE_T1","ACTIVE_POST_T1","HALTED_ACTIVE"}:self._active_by_symbol[t["symbol"]]=new
   else:self._active_by_symbol.pop(t["symbol"],None)
- def _state(self,t):return TradeState(t["state"],float(t["entry_alert_price"]),float(t["structural_stop"]),float(t["t1"]),float(t["t2"]),dt(t["monitoring_deadline"]),t.get("pre_halt_state"))
+ def _state(self,t):
+  from ipr.display_levels import monitoring_prices
+  return TradeState(t["state"],*monitoring_prices(t),dt(t["monitoring_deadline"]),t.get("pre_halt_state"))
+ def _observe_filtered_positions(self,operation,*args):
+  from ipr.review_flags import MINIMUM_STOP_WIDTH_FILTER_ENABLED
+  if not MINIMUM_STOP_WIDTH_FILTER_ENABLED:return
+  try:
+   from ipr.filtered_positions import FilteredPositions
+   import json
+   if not hasattr(self,"_filtered_positions"):
+    self._filtered_positions=FilteredPositions(lambda row:print(json.dumps(row),flush=True))
+   getattr(self._filtered_positions,operation)(*args)
+  except Exception as exc:
+   print({"stage":"FILTERED_POSITION_OBSERVER_ERROR","exception_type":type(exc).__name__},flush=True)
+ @synchronized
+ def expire_filtered_positions(self,now):
+  self._observe_filtered_positions("tick",now)
+ def _managed_snapshot(self,t):
+  from dataclasses import replace
+  from ipr.managed_position import position_from_record
+  position=position_from_record(t,deadline=dt(t["monitoring_deadline"]))
+  latest=getattr(self,"_managed_last_prints",{}).get(t["symbol"])
+  if latest and latest[0]==t["trade_id"] and (position.last_at is None or latest[1]>position.last_at):
+   position=replace(position,last_at=latest[1],last_price=latest[2])
+  return position
+ @synchronized
+ def expire_managed_positions(self,now):
+  from ipr.managed_position import expire
+  from ipr.managed_trade_event import enabled
+  for symbol,t in list(self._active_by_symbol.items()):
+   if not enabled(t) or now<dt(t["monitoring_deadline"]):continue
+   position,alerts=expire(self._managed_snapshot(t),now)
+   if alerts:self._save_managed(symbol,t,position,alerts,now,None)
+ def _save_managed(self,symbol,t,position,alerts,at,price,metadata=None):
+  from ipr.managed_trade_event import commit
+  token=self.leadership.require_current()
+  saved=commit(self.lua,self.r,self.worker_id,token.leader_generation,t,position,alerts,at,price,metadata=metadata)
+  if position.closed:
+   self._active_by_symbol.pop(symbol,None)
+   getattr(self,"_managed_last_prints",{}).pop(symbol,None)
+  else:self._active_by_symbol[symbol]=saved
  def _monitor_trade(self,symbol,tr):
   t=self._active(symbol)
   if not t:return
-  ns,evt=apply_event(self._state(t),MarketEvent("TRADE",tr.trade_ts,tr.sequence,tr.price,True))
-  if evt!=MonitorEvent.NONE:self._commit_trade(t,ns,evt,tr.trade_ts,tr.price)
+  from ipr.managed_trade_event import enabled
+  if enabled(t):
+   from ipr.managed_position import observe_trade
+   if t["state"]=="HALTED_ACTIVE":return
+   if tr.trade_ts < dt(t["updated_at"]):return
+   position=self._managed_snapshot(t)
+   position,alerts=observe_trade(position,tr.trade_ts,tr.price,eligible=tr.eligible,stop_only=tr.stop_only)
+   if alerts:
+    price=tr.price if alerts[-1].kind != "FINAL" else None
+    self._save_managed(symbol,t,position,alerts,tr.trade_ts,price,tr.metadata if price is not None else None)
+   elif position.last_at==tr.trade_ts and tr.eligible:
+    if not hasattr(self,"_managed_last_prints"):self._managed_last_prints={}
+    self._managed_last_prints[symbol]=(t["trade_id"],position.last_at,position.last_price)
+   return
+  ns,evt=apply_event(self._state(t),MarketEvent("TRADE",tr.trade_ts,tr.sequence,tr.price,tr.eligible))
+  if evt!=MonitorEvent.NONE:self._commit_trade(t,ns,evt,tr.trade_ts,tr.price,tr.metadata)
  def _monitor_bar(self,symbol,bar,received_at):
   t=self._active(symbol)
   if not t:return
+  from ipr.managed_trade_event import enabled
+  if enabled(t):return
   ts=dt(bar["t"])+timedelta(minutes=1)
   ns,evt=apply_event(self._state(t),MarketEvent("BAR_CLOSE",ts,0,float(bar["c"]),True))
   if evt!=MonitorEvent.NONE:self._commit_trade(t,ns,evt,ts)
