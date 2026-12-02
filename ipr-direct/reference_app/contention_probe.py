@@ -51,14 +51,24 @@ class Probe:
  def snapshot(self):
   with self.guard:return {'histogram_upper_seconds':BINS,'stats':{k:{**v,'histogram':list(v['histogram'])} for k,v in self.stats.items()},'owner':self.lock.owner_snapshot() if self.lock else None,'stack_requests':self.requested,'stack_dumps':self.dumped,'errors':self.errors,'scope':'per-process aggregates; dump budget Redis-gated per session'}
 class ObservedRLock:
- def __init__(self,probe):self.raw=threading.RLock();self.probe=probe;probe.lock=self;self.owner=None;self.frames=[]
+ def __init__(self,probe):
+  self.raw=threading.RLock();self.probe=probe;probe.lock=self;self.owner=None;self.frames=[]
+  self.observe_waiters=False;self.waiters={}
  @contextlib.contextmanager
  def operation(self,name):
   old=getattr(TLS,'operation',None);TLS.operation=name if name in OPS else 'other'
   try:yield
   finally:TLS.operation=old
  def acquire(self,blocking=True,timeout=-1):
-  t=time.monotonic();ok=self.raw.acquire(blocking,timeout)
+  t=time.monotonic()
+  waiter=None
+  if self.observe_waiters and blocking:
+   tid=threading.get_ident()
+   if tid!=self.owner and len(self.waiters)<16:
+    waiter=tid;self.waiters[tid]=(getattr(TLS,'operation',None) or 'other',t)
+  try:ok=self.raw.acquire(blocking,timeout)
+  finally:
+   if waiter is not None:self.waiters.pop(waiter,None)
   if ok:
    name=getattr(TLS,'operation',None) or 'other';self.probe.record('lock_wait',name,time.monotonic()-t)
    self.frames.append((name,time.monotonic()));self.owner=threading.get_ident();TLS.decision_probe=self.probe
@@ -73,6 +83,11 @@ class ObservedRLock:
  def owner_snapshot(self):
   frames=list(self.frames)
   return {'thread_id':self.owner,'operation':frames[-1][0] if frames else None,'held_seconds':time.monotonic()-frames[0][1] if frames else 0.,'depth':len(frames)}
+ def ingress_lock_snapshot(self,now):
+  owner=self.owner_snapshot()
+  waiters=self.waiters.copy()
+  return owner,[{'thread_id':tid,'operation':name,'waiting_seconds':max(0.,now-start)}
+                for tid,(name,start) in waiters.items()]
 def observe_redis(client,probe):
  # Instrument this client execute_command once; registered Script calls it.
  # Separate Pipeline objects/private _execute_command bypass this wrapper.

@@ -157,6 +157,21 @@ class Recorder:
                 "lane_count": len(lanes), "lane_limit": MAX_LANES,
                 "lane_capacity": LANE_CAPACITY}
 
+    def ingress_snapshot(self, row, stacks):
+        # The ingress watchdog can fire before a recovery window exists.
+        # The producer only queues bounded data, including at the worker's
+        # age rejection while it owns the decision lock.
+        try:
+            if not enabled():
+                return
+            self.emit("INGRESS_QUEUE", **row)
+            for role, (thread_id, frames) in stacks.items():
+                self.emit("INGRESS_STACK", trigger=row["trigger"], reason=row["reason"],
+                          capture_monotonic=row["capture_monotonic"], role=role,
+                          thread_id=thread_id, frames=frames)
+        except Exception:
+            self.observer_errors += 1
+
     def outside_summary(self):
         rows = [x['outside_scan'] for x in tuple(self.lanes.values())]
         return {'count':sum(x['count'] for x in rows),

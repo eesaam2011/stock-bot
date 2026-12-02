@@ -17,7 +17,7 @@
   "reference_app/confluence_diagnostics.py": "ed04795149ea63493e1107a64fd628c76c7250a331457365a2e7666f314812cb",
   "reference_app/confluence_state.py": "94fe9218377058b67ba34aff82348a4218d43e3d37c53fbfcf9a0d41558bcb4e",
   "reference_app/constants.py": "958ed8e49b5c0303db5839f94e68b4e791751c6a957f35171e28112a6258dc4d",
-  "reference_app/contention_probe.py": "e393fa79fdf31907c1d7ebf236c4fdf04ec9d47614294bcb9be727ed3dc43a9f",
+  "reference_app/contention_probe.py": "57347d72631a97a63d84e077294ace8a2690d0cdee3e4ef3cff749edc3fbd4db",
   "reference_app/durable_outbox_sender.py": "b7b656eeeccb38cb8c4f315150aff6cedb5fdf0f2f03f9a7411f26e77abfc4e2",
   "reference_app/early_core_engine.py": "2978c25b361f74e843b9fc52514884fc7c0371c0f5f12ef4933184f5b4c77dcf",
   "reference_app/early_core_features.py": "ee8a109eb04d3c1d8503d496fa83bf5fb34b956b60afbdf3d5715bd82c56171c",
@@ -78,6 +78,6 @@
   "reference_app/trade_transition_commit.py": "c8b3201d47fe2a54314ffdc6f84380059c501e933c806e18e4e9a08739aa0995",
   "reference_app/transitions.py": "f10d90830b095328d3e584cc213a2fa4c7c0c710018d8324813154f5299bb5ac",
   "reference_app/websocket_runtime.py": "1150bfb74dc9ac0d6790b8b428148fd8390043c62c2048fa80d8e1d03719068d",
-  "reference_app/ws_ingress.py": "95f222017ee488a9554a2c4a507e0e9d7cc3affac88e2261b8f6ef4533adc17e",
+  "reference_app/ws_ingress.py": "28a454f1513cfbbdb5628331fcf6c1b6619db385968646d371415d35482c3303",
   "requirements.txt": "5b83003a85434fcd3eeb8d2d28b5423f941138c0145ae8d56ac5df0c3b52655c"
 }

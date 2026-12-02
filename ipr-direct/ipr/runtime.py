@@ -152,6 +152,10 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
   if IPR_RECOVERY_DIAG_ENABLED:
    from .recovery_diag import install as install_recovery_diag
    diag=install_recovery_diag(r,api)
+   if diag is not None:
+    from functools import partial
+    r.ingress_factory=partial(r.ingress_factory,ingress_diagnostics=diag.ingress_snapshot)
+    p._decision_lock.raw.observe_waiters=True
  except Exception:pass
  shadow=None
  try:

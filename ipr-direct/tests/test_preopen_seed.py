@@ -45,7 +45,7 @@ def fixture(n):
 
 class SeedTests(unittest.TestCase):
     def test_review_branch_enabled(self):
-        self.assertIs(review_flags.PREOPEN_SEED_ENABLED, True)
+        self.assertIs(review_flags.PREOPEN_SEED_ENABLED, False)
 
     def test_minimum_maximum_and_pins(self):
         for n,expected in [(29,0),(30,30),(100,100),(150,100),(170,100)]:

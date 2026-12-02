@@ -2,18 +2,19 @@
 CPython threads still share the GIL: this does NOT promise a real-time bound.
 Queue age is measured from decoded callback receipt, not wire/server send time.
 """
-import asyncio,time
+import asyncio,re,sys,threading,time
 from contextlib import nullcontext
 from contention_probe import TLS
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timezone
+from itertools import chain
 from ingress_delay_stats import MinuteDelayStats
 
 class IngressBacklogError(RuntimeError):pass
 
 class BoundedWSIngress:
- def __init__(self,pipeline,recovery,allowed,*,capacity=8192,max_age_seconds=5.0,on_gap=None,logger=print):
+ def __init__(self,pipeline,recovery,allowed,*,capacity=8192,max_age_seconds=5.0,on_gap=None,logger=print,ingress_diagnostics=None):
   if capacity<1 or max_age_seconds<=0:raise ValueError('INVALID_INGRESS_BOUNDS')
   self.p=pipeline;self.rec=recovery;self.allowed=allowed
   self.capacity=capacity;self.max_age=max_age_seconds;self.logger=logger;self.on_gap=on_gap
@@ -21,11 +22,13 @@ class BoundedWSIngress:
   self.high_water=0;self.max_delay=0.;self.max_complete_delay=0.;self.max_reader_callback=0.;self.failure_count=0
   self.q=None;self.task=None;self.watch=None;self.failure=None;self.accepting=False;self.inflight=None
   self.executor=None;self._logged=False
+  self._ingress_diagnostics=ingress_diagnostics
+  self._worker_item=None;self._waiting_batch=None;self._last_age_diagnostic=None
   self.delay_stats=MinuteDelayStats();self._start_delay=0.;self._batch_waiting=0;self.batch_size=32;self._element_started=None
  async def begin(self):
   if self.task is not None:raise RuntimeError('INGRESS_NOT_DRAINED')
   self.q=asyncio.Queue(maxsize=self.capacity);self.failure=asyncio.get_running_loop().create_future()
-  self.accepting=True;self._logged=False;self.executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix='ws-decision')
+  self.accepting=True;self._logged=False;self._last_age_diagnostic=None;self.executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix='ws-decision')
   self.task=asyncio.create_task(self._consume());self.watch=asyncio.create_task(self._watch_age())
  def submit(self,kind,msg,received_at):
   begin=time.monotonic();self.received[kind]+=1
@@ -56,6 +59,9 @@ class BoundedWSIngress:
    # Pure in-memory DISCONNECT transition now, before socket close handshake.
    if self.on_gap is not None:self.on_gap()
    self.failure.set_result(exc)
+   if self._ingress_diagnostics is not None and not (
+      isinstance(exc,IngressBacklogError) and exc.args==('INGRESS_QUEUE_TOO_OLD',)):
+    self._observe_ingress('FAILURE',exc)
    if not self._logged:
     self._logged=True
     try:self.logger({'stage':'WS_INGRESS_FAIL_CLOSED','reason':str(exc) if isinstance(exc,IngressBacklogError) else type(exc).__name__,'error_type':type(exc).__name__,'utc':datetime.now(timezone.utc).isoformat()},flush=True)
@@ -66,7 +72,10 @@ class BoundedWSIngress:
   with (self.p._decision_lock.operation("ingress_"+kind) if hasattr(self.p._decision_lock,"operation") else nullcontext()), self.p._decision_lock:
    delay=time.monotonic()-at;self._start_delay=delay;self.max_delay=max(self.max_delay,delay)
    if not self.accepting:return False
-   if delay>self.max_age:raise IngressBacklogError('INGRESS_QUEUE_TOO_OLD')
+   if delay>self.max_age:
+    error=IngressBacklogError('INGRESS_QUEUE_TOO_OLD')
+    if self._ingress_diagnostics is not None:self._observe_ingress('FAILURE',error,age_item=item)
+    raise error
    allow=self.allowed();sym=msg.get('S')
    if kind=='BAR':self.p.on_bar(sym,msg,received_at,allow)
    elif kind=='TRADE':self.p.on_trade(sym,msg,received_at,allow)
@@ -83,9 +92,13 @@ class BoundedWSIngress:
    self.inflight=item;self._batch_waiting=len(batch)-i-1;self._start_delay=0.
    if not self.accepting:break
    t0=time.monotonic();self._element_started=t0;TLS.ingress=True
+   if self._ingress_diagnostics is not None:
+    self._waiting_batch=(batch,i+1)
+    self._worker_item=(threading.get_ident(),item,t0)
    try:ok=self._work(item);error=None
    except Exception as exc:ok=False;error=exc
    finally:
+    self._worker_item=None
     TLS.ingress=False
     probe=getattr(self.p,"contention_probe",None)
     if probe:
@@ -101,6 +114,7 @@ class BoundedWSIngress:
     first=await self.q.get();batch=[first]
     while len(batch)<self.batch_size and not self.q.empty():batch.append(self.q.get_nowait())
     self.inflight=first;self._batch_waiting=len(batch)-1
+    if self._ingress_diagnostics is not None:self._waiting_batch=(batch,0)
     try:
      records=await asyncio.get_running_loop().run_in_executor(self.executor,self._work_batch,batch)
      for item,ok,error,start_delay,complete_delay in records:
@@ -115,6 +129,7 @@ class BoundedWSIngress:
        self._fail(error)
      for item in batch[len(records):]:self.dropped[item[0]]+=1
     finally:
+     self._waiting_batch=None
      self._batch_waiting=0;self.inflight=None
      for item in batch:self.q.task_done()
   except asyncio.CancelledError:raise
@@ -131,6 +146,55 @@ class BoundedWSIngress:
     if probe:probe.request("QUEUE_AGE_OVER_2_SECONDS",oldest[3])
    if oldest and time.monotonic()-oldest[3]>self.max_age:
     self._fail(IngressBacklogError('INGRESS_BACKLOG_TIMEOUT'))
+   elif self._ingress_diagnostics is not None and oldest and time.monotonic()-oldest[3]>2.0:
+    self._observe_ingress('QUEUE_AGE_OVER_2_SECONDS',age_item=oldest)
+ def _observe_ingress(self,trigger,error=None,*,age_item=None):
+  try:
+   now=time.monotonic()
+   if trigger=='QUEUE_AGE_OVER_2_SECONDS':
+    previous=self._last_age_diagnostic
+    if previous and (previous[0]==age_item[3] or now-previous[1]<5.):return
+    self._last_age_diagnostic=(age_item[3],now)
+   worker=self._worker_item
+   pending=self._waiting_batch
+   # Under supported CPython, deque.copy() takes a bounded snapshot without
+   # walking a live iterator or invoking asyncio methods from the worker.
+   queued=self.q._queue.copy() if self.q is not None else ()
+   batch_tail=pending[0][pending[1]:] if pending else ()
+   counts=Counter(item[0] for item in queued)
+   counts.update(item[0] for item in batch_tail)
+   oldest=min((item[3] for item in chain(queued,batch_tail)),default=None)
+   thread_id,item,started=worker if worker else (None,None,None)
+   symbol=item[1].get('S') if item else None
+   if type(symbol) is not str or not re.fullmatch(r'[A-Z0-9.\-]{1,16}',symbol):symbol=None
+   lock_snapshot=getattr(self.p._decision_lock,'ingress_lock_snapshot',None)
+   owner,waiters=lock_snapshot(now) if lock_snapshot else (None,None)
+   owner_id=owner['thread_id'] if owner else None
+   frames=sys._current_frames()
+   stacks={}
+   for role,tid in (('worker',thread_id),('owner',owner_id)):
+    if tid is None or (role=='owner' and tid==thread_id):continue
+    frame=frames.get(tid);stack=[]
+    while frame is not None and len(stack)<12:
+     code=frame.f_code
+     stack.append((code.co_filename.rsplit('/',1)[-1][:80],frame.f_lineno,code.co_name[:48]))
+     frame=frame.f_back
+    stacks[role]=(tid,stack)
+   observed=age_item or (worker[1] if worker else self.inflight)
+   self._ingress_diagnostics(
+    dict(trigger=trigger,reason=str(error) if isinstance(error,IngressBacklogError) and str(error) in
+         {'INGRESS_BACKLOG_TIMEOUT','INGRESS_QUEUE_TOO_OLD','INGRESS_QUEUE_FULL'} else None,
+         capture_monotonic=now,queue_length=sum(counts.values()),
+         queue_by_kind={kind:counts[kind] for kind in ('BAR','TRADE','STATUS')},
+         oldest_queued_age_seconds=max(0.,now-oldest) if oldest is not None else None,
+         trigger_item_age_seconds=max(0.,now-observed[3]) if observed else None,
+         worker={'thread_id':thread_id,'kind':item[0],'symbol':symbol,
+                 'processing_seconds':now-started} if worker else None,
+         decision_lock_owner=owner,decision_lock_waiters=waiters,
+         scope='best-effort sampled fields; waiting excludes current worker; waiters max 16'),
+    stacks)
+  except Exception:
+   pass
  async def wait_failure(self):
   return await asyncio.shield(self.failure)
  async def end(self):
