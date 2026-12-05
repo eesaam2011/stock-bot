@@ -78,6 +78,6 @@
   "reference_app/trade_transition_commit.py": "c8b3201d47fe2a54314ffdc6f84380059c501e933c806e18e4e9a08739aa0995",
   "reference_app/transitions.py": "f10d90830b095328d3e584cc213a2fa4c7c0c710018d8324813154f5299bb5ac",
   "reference_app/websocket_runtime.py": "1150bfb74dc9ac0d6790b8b428148fd8390043c62c2048fa80d8e1d03719068d",
-  "reference_app/ws_ingress.py": "28a454f1513cfbbdb5628331fcf6c1b6619db385968646d371415d35482c3303",
+  "reference_app/ws_ingress.py": "c686b8fc82312e8d3322c4cf47efe6393febd6aae939994c660f761eefa2dcac",
   "requirements.txt": "5b83003a85434fcd3eeb8d2d28b5423f941138c0145ae8d56ac5df0c3b52655c"
 }

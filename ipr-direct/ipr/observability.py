@@ -61,8 +61,36 @@ def observed_phase(name):return OBS.phase(name)
 
 class RedisTelemetry:
  """One measurement per invoked client command; no argument retention."""
- COMMANDS={'get','set','mget','eval','evalsha','hget','hset','hlen','hmget','scan','exists','time','ttl','incr','delete','ping'}
+ COMMANDS={'get','set','mget','eval','evalsha','hget','hset','hlen','hmget','scan','exists','time','ttl','pttl','incr','delete','ping'}
  def __init__(self,raw,diagnostics=OBS):self.raw=raw;self.diagnostics=diagnostics
+ def invoke(self,name,original,args,kwargs):
+  from redis.exceptions import TimeoutError as RedisTimeout
+  from .redis_read_recovery import RedisReadExpired,RedisReadTimeout,active_read,read_only
+  recovery=getattr(self,'_read_recovery',None)
+  if recovery is not None:recovery.barrier.check()
+  context=active_read.get()
+  if context is not None:context.reject_if_expired()
+  readonly=read_only(name,args);witness=context if readonly else None
+  if witness is not None:witness.begin()
+  try:
+   result=original(*args,**kwargs)
+   if witness is not None:witness.succeed()
+   return result
+  except RedisReadExpired as exc:
+   if recovery is not None:recovery.observed_timeout(exc)
+   raise
+  except RedisTimeout as exc:
+   if readonly:
+    error=RedisReadTimeout(name.upper())
+    if witness is not None:witness.record_timeout(error)
+    if recovery is not None:recovery.observed_timeout(error)
+    raise error from exc
+   if recovery is not None:
+    from r9core.chain import APPEND
+    if not (name=='eval' and args and args[0]==APPEND):recovery.observed_ambiguous()
+   raise
+  finally:
+   if witness is not None:witness.end()
  def __getattr__(self,name):
   original=getattr(self.raw,name)
   if name not in self.COMMANDS:return original
@@ -70,7 +98,7 @@ class RedisTelemetry:
   if not IPR_RECOVERY_DIAG_ENABLED:
    def measured(*a,**kw):
     start=time.monotonic()
-    try:return original(*a,**kw)
+    try:return self.invoke(name,original,a,kw)
     finally:self.diagnostics.record_redis(name.upper(),time.monotonic()-start)
    return measured
   from . import recovery_diag as diag
@@ -84,7 +112,7 @@ class RedisTelemetry:
    start=time.monotonic()
    completed=False
    try:
-    result=original(*a,**kw)
+    result=self.invoke(name,original,a,kw)
     completed=True
     return result
    finally:

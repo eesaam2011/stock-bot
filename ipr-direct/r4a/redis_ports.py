@@ -12,7 +12,10 @@ class LeaseBackend:
   self.lua.renew(worker,ttl);return True
  def compare_and_delete(self,worker):return self.lua.release(worker)
  def current_identity(self):
-  owner,generation=self.r.mget([self.lua.leader_key,self.lua.generation_key])
+  from redis.exceptions import TimeoutError as RedisTimeout
+  from ipr.redis_read_recovery import LeadershipReadTimeout
+  try:owner,generation=self.r.mget([self.lua.leader_key,self.lua.generation_key])
+  except RedisTimeout as exc:raise LeadershipReadTimeout('REDIS_LEADERSHIP_READ_TIMEOUT') from exc
   return (owner.decode() if isinstance(owner,bytes) else owner,int(generation or 0))
  def current_owner(self):
   v=self.r.get(self.lua.leader_key);return v.decode() if isinstance(v,bytes) else v

@@ -144,6 +144,10 @@ async def pause(stop,seconds):
 async def run(bundle,api,redis,env,boot,started_monotonic=None):
  started=time.monotonic() if started_monotonic is None else started_monotonic
  r,state,clock,measure=await asyncio.to_thread(build,bundle,api,redis,env,boot);p=r.a.bridge.p
+ redis_recovery=getattr(r,'redis_read_recovery',None)
+ if redis_recovery is not None and hasattr(redis,'invoke'):
+  redis_recovery.loop=asyncio.get_running_loop()
+  redis._read_recovery=redis_recovery
  gate=gate_for(state,time.monotonic,r.wall,started);r.a.scan_gate=gate
  state['_runtime']=r;state['_blocked_trades']=BlockedTrades(bundle['eligible'])
  diag=None
@@ -176,7 +180,7 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
   while not r.stop.is_set() and r.wall()<seed.cutoff:
    delay=(seed.start-r.wall()).total_seconds()
    if delay<=0 and state['ready'] and r.auth and not r.c.failed and not r.c.inflight:
-    await asyncio.to_thread(seed.attempt,r,bundle,state['history']['features'],floats,BatchNews(env,requests.post),selection)
+    await (getattr(r,'worker',asyncio.to_thread))(seed.attempt,r,bundle,state['history']['features'],floats,BatchNews(env,requests.post),selection)
     break
    await pause(r.stop,min(30,max(.25,delay)))
   if seed.at is None and r.wall()>=seed.cutoff:seed.report('WINDOW_CLOSED')
@@ -201,7 +205,7 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
    state['history']=h;state['ready']=True
    print(json.dumps({'stage':'PREP_READY','symbols_with_history':len(h['features']),'symbols_without_history':len(bundle['eligible'])-len(h['features'])}),flush=True)
   while not r.stop.is_set() and not state['ready']:
-   try:await asyncio.to_thread(work)
+   try:await (getattr(r,'worker',asyncio.to_thread))(work)
    except ChainFailure:raise
    except Exception as e:
     state['ready']=False;gate.invalidate('PREP_FAILED');print(json.dumps({'stage':'PREP_FAILED_NEW_ENTRIES_DISABLED','reason':reason(e)}),flush=True);await pause(r.stop,300.)
@@ -212,10 +216,11 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
   from ipr.scan_timing import safe_timings
   timings=safe_timings(clock=time.monotonic,wall=r.wall);r.scan_timings=timings
   scan_gate=gate_for(state,time.monotonic,r.wall)
+  redis_recovery=getattr(r,'redis_read_recovery',None)
   volumes=None
   while not r.stop.is_set():
    start=time.monotonic();market=bundle['market'];now=r.wall()
-   if state['ready'] and market and dt(market['open'])<=now<dt(market['close']):
+   if state['ready'] and (redis_recovery is None or redis_recovery.scan_allowed()) and market and dt(market['open'])<=now<dt(market['close']):
     exclusions=ScanExclusions();generation=scan_gate.generation
     timings.begin(start,now)
     try:
@@ -248,7 +253,15 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
        scores={s:v for s,v in scores.items() if 0<=(end-dt(v['snapshot_ts'])).total_seconds()<=60}
        exclusions.snapshot_check_complete=True
       with timings.phase('needs'):
-       with p._decision_lock:needs=r.a.bridge.needs(recovery_symbols=r.a.barrier.persisted_R)
+       bridge=r.a.bridge
+       if hasattr(bridge,'local_needs'):
+        connection=r.c.connection
+        token=bridge.leadership.require_current()
+        with p._decision_lock:
+         if r.c.connection!=connection:raise ValueError('SCAN_CONNECTION_CHANGED')
+         needs=bridge.local_needs(token,recovery_symbols=r.a.barrier.persisted_R)
+       else:
+        with p._decision_lock:needs=bridge.needs(recovery_symbols=r.a.barrier.persisted_R)
       with timings.phase('selection'):
        seed_policy=getattr(r,'preopen_seed',None)
        if seed_policy is not None and seed_policy.hold():
@@ -270,7 +283,9 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
       # Observe activity only: scan_rest is NOT a gated operation.
       with timings.requests(api):
        with r.heavy_window.operation('scan_rest'):return work()
-     await asyncio.to_thread(scan_work)
+     await (getattr(r,'worker',asyncio.to_thread))(scan_work)
+     if redis_recovery is not None and state['scan_ok'] and generation==scan_gate.generation:
+      redis_recovery.scan_succeeded()
      scan_diagnostics.finish(True,time.monotonic()-start)
      timings.finish(True,time.monotonic()-start,None,r.wall())
     except ChainFailure as e:
@@ -296,23 +311,23 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
      def native_work():
       with api.operation('native'):return resilience.work(syms,now,True) if resilience is not None else r.a.bridge.native_cycle(syms,now,True)
      native_phase(r,'QUEUED')
-     await asyncio.to_thread(native_work)
+     await (getattr(r,'worker',asyncio.to_thread))(native_work)
     else:native_phase(r,'NO_PROVEN_SYMBOLS')
    native_phase(r,'PAUSE')
    await pause(r.stop,5.)
  async def upkeep():
   while not r.stop.is_set():
-   await asyncio.to_thread(p.expire_entry_opportunities,r.wall());r.notify_cases_changed()
+   await (getattr(r,'worker',asyncio.to_thread))(p.expire_entry_opportunities,r.wall());r.notify_cases_changed()
    from ipr.review_flags import DISPLAY_CENT_RULE_ENABLED
    if DISPLAY_CENT_RULE_ENABLED:
     coordinator=getattr(r.a,'_recovery_io',None)
     if coordinator is not None:
-     await asyncio.to_thread(coordinator.expire_managed_positions,r.wall())
+     await (getattr(r,'worker',asyncio.to_thread))(coordinator.expire_managed_positions,r.wall())
     elif r.a.transport_trusted:
-     await asyncio.to_thread(p.expire_managed_positions,r.wall())
+     await (getattr(r,'worker',asyncio.to_thread))(p.expire_managed_positions,r.wall())
    from ipr.review_flags import MINIMUM_STOP_WIDTH_FILTER_ENABLED
    if MINIMUM_STOP_WIDTH_FILTER_ENABLED:
-    await asyncio.to_thread(p.expire_filtered_positions,r.wall())
+    await (getattr(r,'worker',asyncio.to_thread))(p.expire_filtered_positions,r.wall())
    gate.expire() # SCAN_VALIDITY_SECONDS=150; per-scan freshness stays 60 seconds.
    await pause(r.stop,1.)
  from ipr.review_flags import SIP_METADATA_DIAGNOSTICS_ENABLED
@@ -333,6 +348,7 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
  async def after_init(fn):
   gate=getattr(r,'initialized',None)
   if gate is not None:await gate.wait()
+  if redis_recovery is not None:return await redis_recovery.supervise(fn)
   return await fn()
  tasks=[asyncio.create_task(r.run()),asyncio.create_task(metrics()),asyncio.create_task(measure.loop_lag(r.stop))]
  native_observer=getattr(r.a.bridge,'native_timing',None)
@@ -354,6 +370,8 @@ async def run(bundle,api,redis,env,boot,started_monotonic=None):
   for t in tasks:t.cancel()
   try:await close_tasks(tasks,r.failure,60.)
   finally:
+   if redis_recovery is not None and getattr(redis,'_read_recovery',None) is redis_recovery:
+    del redis._read_recovery
    if metadata_reporter is not None:metadata_reporter.report(r.wall(),r.exit_reason)
    if shadow is not None:
     try:shadow.close()

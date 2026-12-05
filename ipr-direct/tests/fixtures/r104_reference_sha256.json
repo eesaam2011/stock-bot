@@ -55,7 +55,7 @@
   "reference_app/epoch_subscription_policy.py": "d21e33b5286da9301c1e8016b43de216310894b97d8f551b99fda225f5651716",
   "reference_app/entry_commit.py": "7dd96ccf778dd1ec8f64d0b853beeb4af58678beff1477f8972a27d98a605914",
   "reference_app/transitions.py": "f10d90830b095328d3e584cc213a2fa4c7c0c710018d8324813154f5299bb5ac",
-  "reference_app/ws_ingress.py": "28a454f1513cfbbdb5628331fcf6c1b6619db385968646d371415d35482c3303",
+  "reference_app/ws_ingress.py": "c686b8fc82312e8d3322c4cf47efe6393febd6aae939994c660f761eefa2dcac",
   "reference_app/leadership.py": "662a560efe7223dd76651ff4d85301e8f1d925d8d45bf76edf9d0005e238f02f",
   "reference_app/message_template.py": "5ee8eab302f7453cc6a6fc2cf65d932337a8c277f5be3a576c4741425ff3dc8f",
   "reference_app/redis_lua_production.py": "68a8219f7c33e9cd29f99720e937e9ea403d792f40e95c64dc4f9066dca90683",

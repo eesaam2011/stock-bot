@@ -26,6 +26,8 @@ class EvidenceRuntime(Runtime):
   if args:args[0]=adapter.checkpoint
   else:kw["state"]=adapter.checkpoint
   super().__init__(adapter,*args,**kw)
+  from ipr.redis_read_recovery import RedisReadRecovery
+  self.redis_read_recovery=RedisReadRecovery(self)
   adapter.incremental_clock=self.clock
   self.proof=adapter.proof;self.store=ProofStore(self.state,self.proof);adapter.store=self.store
   self.wake=asyncio.Event();self.attempts=0;self.last_attempt=None;self.recovery_running=False;self.last_incremental=None;self.incremental_cursor=None;self.incremental_attempts=0
@@ -63,15 +65,28 @@ class EvidenceRuntime(Runtime):
   while not self.stop.is_set():
    await self.case_event.wait();self.case_event.clear()
    def read_needs():
+    bridge=self.a.bridge
+    if not hasattr(bridge,'local_needs'): # Injected adapter contract.
+     with bridge.p._decision_lock:
+      return bridge.needs(recovery_symbols=self.a.barrier.persisted_R)
+    connection=self.c.connection
+    token=bridge.leadership.require_current()
     with self.a.bridge.p._decision_lock:
-     return self.a.bridge.needs(recovery_symbols=self.a.barrier.persisted_R)
-   needs=await asyncio.to_thread(read_needs)
+     if self.c.connection!=connection:return None
+     return bridge.local_needs(token,recovery_symbols=self.a.barrier.persisted_R)
+   from ipr.redis_read_recovery import EpochPaused,read_failure
+   try:needs=await self.worker(read_needs)
+   except Exception as exc:
+    if read_failure(exc) is None and not isinstance(exc,EpochPaused):raise
+    await self.redis_read_recovery.handle(exc)
+    continue
+   if needs is None:continue
    def replan():
     self.planner.after_ack()
     result=self.planner.propose(needs)
     self.a.bridge.release_unused_history(self.c,self.a.recovering,self.a.barrier.persisted_R)
     return result
-   result=await asyncio.to_thread(replan)
+   result=await self.worker(replan)
    if result['status']=='APPLIED' and not self.a.transport_trusted and self.auth and not self.c.inflight and self.c.bar==self.c.desired_bar and self.c.trade==self.c.desired_trade:self.wake.set()
  def received(self,msg,received):
   if msg.get('T') in {'c','x','u','error'}:self.revoke('SOURCE_REVISION_OR_ERROR')
@@ -85,6 +100,32 @@ class EvidenceRuntime(Runtime):
    self.store.save('INVALID_OR_CONFLICTING_BAR',self.a.barrier.persisted_R,msg)
    raise SafetyStop('INVALID_OR_CONFLICTING_BAR')
   if changed and (not self.a.transport_trusted or msg.get('S') in self.a.recovering):self.wake.set()
+ async def observe_stream_async(self,msg,received):
+  kind=msg.get('T')
+  if kind in {'c','x','u'}:
+   self.revoke('SOURCE_REVISION_OR_ERROR')
+   await self._socket_journal().run(self._save_correction,msg,received)
+   return
+  changed=self.proof.observe(msg,received)
+  if kind=='b' and msg.get('S') in self.proof.invalid:
+   from r4a.guards import SafetyStop
+   self.revoke('INVALID_OR_CONFLICTING_BAR')
+   self.a.barrier.persisted_R.add(msg['S'])
+   await self._socket_journal().run(self.store.save,'INVALID_OR_CONFLICTING_BAR',
+                                    set(self.a.barrier.persisted_R),msg)
+   raise SafetyStop('INVALID_OR_CONFLICTING_BAR')
+  if changed and (not self.a.transport_trusted or msg.get('S') in self.a.recovering):self.wake.set()
+  seed=getattr(self,'preopen_seed',None)
+  if seed is not None:seed.note_bar(self,msg,received)
+ def _save_correction(self,msg,received):
+  if not isinstance(msg.get('S'),str):raise ValueError('CORRECTION_SYMBOL_MISSING')
+  self.proof.observe(msg,received)
+  self.a.barrier.persisted_R.add(msg['S'])
+  return self.store.save('CORRECTION_NO_INVERSE',set(self.a.barrier.persisted_R),msg)
+ def _socket_journal(self):
+  from ipr.journal_worker import JournalWorker
+  if not hasattr(self,'_journal_worker'):self._journal_worker=JournalWorker(self)
+  return self._journal_worker
  def set_desired(self,bar,needs):
   self.check_session();self.leader.require_current()
   with self.a.control_lock:
@@ -136,7 +177,7 @@ class EvidenceRuntime(Runtime):
      if gate is None:return self.a.admit_incremental(batch,now)
      with gate.operation('incremental'):
       return self.a.admit_incremental(batch,self.wall()) # evidence as-of actual attempt, after gate wait
-    await asyncio.to_thread(incremental_work)
+    await self.worker(incremental_work)
     if self.a.recovering & self.proof.witnessed(self.wall()):self.wake.set()
     continue
    if self.last_attempt is not None:
@@ -148,23 +189,30 @@ class EvidenceRuntime(Runtime):
    if not self.proof.witnessed(now):continue
    self.attempts+=1;self.last_attempt=self.clock();self.recovery_running=True
    try:
-    ok=await asyncio.to_thread(self.a.recover,now)
+    ok=await self.worker(self.a.recover,now)
     if ok:self.last_incremental=self.clock()
    finally:self.recovery_running=False;self.notify_cases_changed()
  async def connection(self):
   try:return await super().connection()
   finally:
    self.proof.invalidate();self.wake.clear()
-   self.store.save('CONNECTION_ENDED_UNTRUSTED',self.a.barrier.persisted_R)
+   recovery=getattr(self,'redis_read_recovery',None)
+   if recovery is not None and recovery.active and not self.stop.is_set():
+    await recovery.ready.wait()
+   if recovery is None or not (self.stop.is_set() and not recovery.ready.is_set()):
+    await self._socket_journal().run(self.store.save,'CONNECTION_ENDED_UNTRUSTED',
+                                     set(self.a.barrier.persisted_R))
  async def connections(self):
   self.loop=asyncio.get_running_loop();self._loop_thread=threading.get_ident()
-  tasks=[asyncio.create_task(super().connections()),asyncio.create_task(self.recovery_loop()),asyncio.create_task(self.case_loop())]
+  tasks=[asyncio.create_task(self.redis_read_recovery.supervise(fn)) for fn in
+         (super().connections,self.recovery_loop,self.case_loop)]
   try:
    done,_=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
    for t in done:t.result()
   finally:
    for t in tasks:t.cancel()
    await asyncio.gather(*tasks,return_exceptions=True)
+   if hasattr(self,'_journal_worker'):self._journal_worker.close()
 
 def attach_B(runtime):
  """Require an EvidenceAdapter, not an unrestricted legacy boolean verifier."""

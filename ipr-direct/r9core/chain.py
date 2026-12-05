@@ -213,7 +213,26 @@ class ChainState:
    keys=[self.leader,self.gen,self.head_key,self.checkpoint_key,self.key(head['segment']),self.seal_key(head['segment']-1),PREFIX+':chain2:latest',PREFIX+':chain2:waiver',self.key(head['segment']-1)]
    try:
     result=self.r.eval(APPEND,9,*keys,self.worker,str(self.generation),self.head_raw or '',mode,str(head['first_sequence']),firstraw,str(seq),raw,newraw,checkpoint,sealraw,self.session,canonical({'stage':'U_R_CARRY_WAIVED','sessions':WAIVED_SESSIONS}),str(oldcount))
-   except Exception as exc:raise ChainFailure('CHAIN2_COMMIT_FAILED key='+self.head_key+' type='+type(exc).__module__+'.'+type(exc).__name__) from exc
+   except Exception as exc:
+    from redis.exceptions import TimeoutError as RedisTimeout
+    from ipr.redis_read_recovery import EpochPaused
+    if isinstance(exc,EpochPaused):raise
+    if not isinstance(exc,RedisTimeout):
+     raise ChainFailure('CHAIN2_COMMIT_FAILED key='+self.head_key+' type='+type(exc).__module__+'.'+type(exc).__name__) from exc
+    # A lost reply can be confirmed without replaying EVAL. Keep the chain
+    # writer lock so another append cannot advance the head during this check.
+    try:
+     self._fence()
+     if self._get(self.head_key)!=newraw or self._get(self.checkpoint_key)!=checkpoint:
+      raise ChainFailure('CHAIN2_COMMIT_OUTCOME_UNKNOWN')
+     if self.r.hget(self.key(head['segment']),str(seq))!=raw:
+      raise ChainFailure('CHAIN2_COMMIT_RECORD_UNKNOWN')
+     if mode=='rotate' and self._get(self.seal_key(head['segment']-1))!=sealraw:
+      raise ChainFailure('CHAIN2_COMMIT_SEAL_UNKNOWN')
+     self._fence()
+    except Exception as verification:
+     raise ChainFailure('CHAIN2_COMMIT_OUTCOME_UNKNOWN') from verification
+    result=[1,0]
    if not isinstance(result,list) or result[0]!=1:raise ChainFailure('CHAIN2_COMMIT_REJECTED '+str(result))
    crossed_warning=head['size_warning_crossed'] and not bool((self.head or {}).get('size_warning_crossed'))
    self.head=head;self.head_raw=newraw;self.seq=seq;self.previous=h;self.archive=archive;self.current_checkpoint_bytes=len(checkpoint.encode())

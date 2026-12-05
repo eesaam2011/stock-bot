@@ -240,7 +240,7 @@ class SenderEquivalence(unittest.TestCase):
  def test_Sender_reviewed_source_with_legacy_store(self):
   import hashlib
   p=Path(__file__).resolve().parents[1]/'ipr/sender.py';s=p.read_text().replace("self.store=__import__('ipr.outbox_mget',fromlist=['outbox_store']).outbox_store(runtime.a.bridge.r)",'self.store=RedisOutboxStore(runtime.a.bridge.r)')
-  self.assertEqual(hashlib.sha256(s.encode()).hexdigest(),'80dcda3fb609911a2bcec81d5814824248f0a3ad6cc5c634cf2b4a09329744d6')
+  self.assertEqual(hashlib.sha256(s.encode()).hexdigest(),'504d701b0a47ef6ce3372910f49cc820104fd948be4defea6830d7ba13ba835d')
 
 class FrozenContracts(unittest.TestCase):
  def test_reference_72_and_API_REST_parent_chain_unchanged(self):

@@ -107,6 +107,7 @@ class Sender:
   self.seen.add(identity);self.seen_order.append(identity)
   if len(self.seen_order)>20000:self.seen.discard(self.seen_order.popleft())
  def step(self):
+  if getattr(getattr(self.r,'redis_read_recovery',None),'suspended',False):return
   r=self.r;r.check_session();r.leader.require_current()
   try:r.a.checks()
   except ClockUnavailable:
@@ -199,7 +200,12 @@ class Sender:
   ex=ThreadPoolExecutor(max_workers=1,thread_name_prefix='ipr-telegram')
   try:
    while not self.r.stop.is_set():
-    await asyncio.get_running_loop().run_in_executor(ex,self.step)
+    from ipr.redis_read_recovery import EpochPaused,read_failure,tracked_worker
+    try:await tracked_worker(self.r,self.step,executor=ex)
+    except Exception as exc:
+     recovery=getattr(self.r,'redis_read_recovery',None)
+     if recovery is None or (not isinstance(exc,EpochPaused) and read_failure(exc) is None):raise
+     await recovery.handle(exc)
     try:await asyncio.wait_for(self.r.stop.wait(),timeout=1.)
     except asyncio.TimeoutError:pass
   finally:ex.shutdown(wait=False,cancel_futures=True)

@@ -12,6 +12,8 @@ class LiveAdapter:
  def transport_trusted(self):return self.__trusted
  def checks(self):
   self.bridge.leadership.require_current()
+  self._check_local_sources()
+ def _check_local_sources(self):
   if not self.root_check():raise Blocked('ROOT_OR_CLOCK_UNPROVEN')
   if not self.clock_check():
    from .clock import ClockUnavailable
@@ -49,7 +51,12 @@ class LiveAdapter:
     self.c.attest(s,history=True,continuity=True,reconciled=True,first_trade=False)
    self.checks();self.__trusted=True;self.c._set_transport_from_adapter(True,_LIVE_ADAPTER_AUTHORITY);self.recovering.clear();self.last=now
    self.checkpoint.append_epoch(self.c.epoch());return True
-  except Exception as exc:self.revoke(type(exc).__name__);return False
+  except Exception as exc:
+   from ipr.redis_read_recovery import EpochPaused,read_failure
+   from ws_ingress import IngressBacklogError
+   if isinstance(exc,(EpochPaused,IngressBacklogError)) or read_failure(exc) is not None:
+    self.close_eligibility(type(exc).__name__);raise
+   self.revoke(type(exc).__name__);return False
   finally:self.measure.observe('recovery',time.monotonic()-start)
  def on_message(self,msg,received):
   kind=msg.get('T');s=msg.get('S');self.received_sequence+=1
@@ -65,7 +72,9 @@ class LiveAdapter:
   mapped={'b':'BAR','t':'TRADE','s':'STATUS'}.get(kind)
   if mapped is None:return False
   try:
-   self.checks()
+   event_leadership=getattr(self.bridge,'require_event_leadership',None)
+   if event_leadership is None:self.checks()
+   else:event_leadership();self._check_local_sources()
    if mapped=='STATUS':
     self.recovery.on_status(msg);self.bridge.event(mapped,msg,received,False);return True
    if not self.__trusted or self.c.failed:return False

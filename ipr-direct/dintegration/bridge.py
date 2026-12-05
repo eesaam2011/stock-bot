@@ -12,6 +12,7 @@ from dreview.core import Needs
 class OriginalBridge:
  def __init__(self,r,lua,leadership,session,root_symbols,rest,worker,session_policy):
   self.r=r;self.leadership=leadership;self.rest=rest;self.needs_revision=0;self._preload_local=threading.local()
+  self._ingress_local=threading.local()
   self.p=ProductionDecisionPipeline(r,lua,leadership,session,sorted(root_symbols),OperationalEarlyCore(rest),OperationalBaseReady(),rest,worker,shadow=False)
   self.p.signal_gate=SignalAdmission(session,session_policy)
   from .native_timing import attach_native_timing
@@ -24,7 +25,14 @@ class OriginalBridge:
    if r['state'] in {'ACTIVE_PRE_T1','ACTIVE_POST_T1','HALTED_ACTIVE'}:
     self.p._active_by_symbol[r['symbol']]=r;self.p._structure_watch_symbols.add(r['symbol'])
  def needs(self,recovery_symbols=()):
-  self.leadership.require_current();self.needs_revision+=1
+  token=self.leadership.require_current()
+  return self.local_needs(token,recovery_symbols)
+ def local_needs(self,token,recovery_symbols=()):
+  # This only snapshots local state. The subsequent publish still fences itself.
+  if token is None or self.leadership.token!=token:
+   from leadership import NotLeader
+   raise NotLeader('leadership changed during needs snapshot')
+  self.needs_revision+=1
   return Needs(self.needs_revision,bar=frozenset(),O=frozenset(self.p._entry_opportunities),A=frozenset(self.p._active_by_symbol),U=frozenset(self.p._entry_uncertain),R=frozenset(recovery_symbols))
  @contextmanager
  def staged_preload(self):
@@ -69,8 +77,21 @@ class OriginalBridge:
   self.leadership.require_current();old=self.p.symbols;self.p.symbols=sorted(symbols)
   try:return self.p.poll_native5(now,allowed)
   finally:self.p.symbols=old
+ @contextmanager
+ def ingress_read(self):
+  token=self.leadership.require_current()
+  self._ingress_local.token=token
+  try:yield
+  finally:del self._ingress_local.token
+ def require_event_leadership(self):
+  token=getattr(self._ingress_local,'token',None)
+  if token is None:return self.leadership.require_current()
+  if self.leadership.token!=token:
+   from leadership import NotLeader
+   raise NotLeader('leadership changed during ingress')
+  return token
  def event(self,kind,msg,received,allow):
-  self.leadership.require_current();self.p.utc_now=lambda:received;s=msg.get('S')
+  self.require_event_leadership();self.p.utc_now=lambda:received;s=msg.get('S')
   if kind=='BAR':return self.p.on_bar(s,msg,received,allow)
   if kind=='TRADE':return self.p.on_trade(s,msg,received,allow)
   if kind=='STATUS':return self.p.on_status(msg)

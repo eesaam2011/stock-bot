@@ -3,6 +3,7 @@
 Only one WS reader. Control mutations occur on the asyncio loop, not in ingress worker.
 """
 import asyncio,json,time
+from contextlib import nullcontext
 from datetime import datetime,timezone
 from ws_ingress import BoundedWSIngress
 from .clocked import ClockedControl
@@ -19,6 +20,8 @@ class PipelinePort:
   self.a=adapter;self.p=adapter.bridge.p
  @property
  def _decision_lock(self):return self.p._decision_lock
+ def ingress_read(self):
+  return getattr(self.a.bridge,'ingress_read',nullcontext)()
  @property
  def _entry_opportunities(self):return self.p._entry_opportunities
  @property
@@ -61,6 +64,9 @@ class Runtime:
  def check_session(self):
   self.authorize()
   if not self.policy.time_allows(self.wall().timestamp()):raise SafetyStop('SESSION_CLOSED')
+ async def worker(self,fn,*args):
+  from ipr.redis_read_recovery import tracked_worker
+  return await tracked_worker(self,fn,*args)
  def set_desired(self,bar,needs):
   self.revoke('SUBSCRIPTION_CHANGE_REQUIRES_RECOVERY')
   self.check_session();self.leader.require_current()
@@ -68,13 +74,13 @@ class Runtime:
   self.checkpoint('DESIRED_UPDATED')
  async def _writer(self):
   while not self.stop.is_set():
-   self.check_session();await asyncio.to_thread(self.control.tick)
+   self.check_session();await self.worker(self.control.tick)
    if self.c.failed:raise SafetyStop('CONTROL_FAILED')
    if self.auth:
-    p=await asyncio.to_thread(self.control.plan)
+    p=await self.worker(self.control.plan)
     if p:
      # Record intent before send; crash/timeout => reconnect and re-ACK, never restore inflight trust.
-     await asyncio.to_thread(self.checkpoint,'CONTROL_INTENT')
+     await self.worker(self.checkpoint,'CONTROL_INTENT')
      wire=dict(p)
      if p['action']=='subscribe':wire['statuses']=['*']
      # Unsubscribe only the named BAR/TRADE deltas; keep the status channel.
@@ -94,8 +100,8 @@ class Runtime:
      continue
     if kind=='subscription':
      if not self.auth or set(msg.get('statuses',[]))!={'*'}:raise SafetyStop('UNPROVEN_ACK')
-     if not await asyncio.to_thread(self.control.ack,self.c.connection,msg.get('bars',[]),msg.get('trades',[])):raise SafetyStop('ACK_REJECTED')
-     self.deadline.ack();await asyncio.to_thread(self.checkpoint,'ACK_CONFIRMED');self.ready.set();continue
+     if not await self.worker(self.control.ack,self.c.connection,msg.get('bars',[]),msg.get('trades',[])):raise SafetyStop('ACK_REJECTED')
+     self.deadline.ack();await self.worker(self.checkpoint,'ACK_CONFIRMED');self.ready.set();continue
     if kind=='error':
      try:
       from ipr.diagnostics import source_error_fields
@@ -103,38 +109,70 @@ class Runtime:
      except Exception:pass
      raise SafetyStop('SOURCE_ERROR')
     if not self.auth:raise SafetyStop('UNAUTHENTICATED_DATA')
-    if self.observe_stream is not None:self.observe_stream(msg,received)
+    observer=getattr(self,'observe_stream_async',None)
+    if observer is not None:await observer(msg,received)
+    elif self.observe_stream is not None:self.observe_stream(msg,received)
     if kind in {'c','x','u'}:
      self.revoke('CORRECTION_REQUIRES_RECOVERY');self.a.recovering.add(msg.get('S'));raise SafetyStop('CORRECTION_REQUIRES_RECOVERY')
     mapped={'b':'BAR','t':'TRADE','s':'STATUS'}.get(kind)
     if mapped:self.ingress.submit(mapped,msg,received)
   raise ConnectionError('SOCKET_EOF')
  async def _watch(self):
+  handled_read_failure=None
   while not self.stop.is_set():
    self.check_session();self.memory.check(self.sample())
-   self.deadline.tick(self.a.transport_trusted)
-   if self.ingress is not None and self.ingress.failure is not None and self.ingress.failure.done():raise self.ingress.failure.result()
+   recovery=getattr(self,'redis_read_recovery',None)
+   if recovery is not None and recovery.ambiguous:
+    raise SafetyStop('REDIS_WRITE_OUTCOME_UNKNOWN')
+   if recovery is not None and recovery.pending is not None:
+    ingress_at_failure=self.ingress
+    await recovery.recover()
+    if ingress_at_failure is not None and ingress_at_failure.failure is not None and ingress_at_failure.failure.done():
+     from ipr.redis_read_recovery import read_failure
+     if read_failure(ingress_at_failure.failure.result()) is not None:handled_read_failure=ingress_at_failure
+   if recovery is None or not recovery.active:self.deadline.tick(self.a.transport_trusted)
+   if self.ingress is not None and self.ingress.failure is not None and self.ingress.failure.done() and self.ingress is not handled_read_failure:
+    from ipr.redis_read_recovery import read_failure
+    failure=self.ingress.failure.result()
+    recovery=getattr(self,'redis_read_recovery',None)
+    if recovery is None or read_failure(failure) is None:raise failure
+    handled_read_failure=self.ingress
+    await recovery.recover()
    if getattr(self.a.bridge.p,'_confluence_lease_lost',False):raise SafetyStop('CONFLUENCE_LEASE_LOST')
    await asyncio.sleep(.25)
  async def _renew(self):
   # Failure is fatal; do not continue market processing while Redis is unavailable.
   while not self.stop.is_set():
-   await asyncio.to_thread(self.leader.renew);self.last_renew=self.clock()
+   from ipr.redis_read_recovery import EpochPaused,read_failure
+   recovery=getattr(self,'redis_read_recovery',None)
+   if recovery is not None:await recovery.ready.wait()
+   if self.stop.is_set():return
+   def renew():
+    if recovery is not None:self.leader.require_current()
+    self.leader.renew()
+   try:await self.worker(renew)
+   except Exception as exc:
+    if recovery is None or (read_failure(exc) is None and not isinstance(exc,EpochPaused)):raise
+    await recovery.handle(exc)
+    continue
+   self.last_renew=self.clock()
    await asyncio.sleep(10)
  async def recover_after_ack(self):
   self.check_session()
   # Slow historical I/O is off the asyncio loop; no automatic positive trust invented by A.
   await self.ready.wait()
   generation=self.c.connection;revision=self.c.revision
-  ok=await asyncio.to_thread(self.a.recover,self.wall())
+  ok=await self.worker(self.a.recover,self.wall())
   if generation!=self.c.connection or revision!=self.c.revision:
    self.revoke('RECOVERY_EPOCH_CHANGED');return False
   return ok
  async def connection(self):
-  self.check_session();await asyncio.to_thread(self.leader.require_current)
-  self.revoke('CONNECTING');await asyncio.to_thread(self.a.connection_started);self.auth=False;self.ready.clear()
-  await asyncio.to_thread(self.checkpoint,'CONNECTION_STARTED')
-  self.ingress=getattr(self,"ingress_factory",BoundedWSIngress)(PipelinePort(self.a),RecoveryPort(self.a),lambda:self.a.transport_trusted,
+  self.check_session();await self.worker(self.leader.require_current)
+  self.revoke('CONNECTING');await self.worker(self.a.connection_started);self.auth=False;self.ready.clear()
+  await self.worker(self.checkpoint,'CONNECTION_STARTED')
+  port=PipelinePort(self.a)
+  if getattr(self,'redis_read_recovery',None) is not None:port.runtime=self
+  self.ingress=getattr(self,"ingress_factory",BoundedWSIngress)(port,RecoveryPort(self.a),lambda:self.a.transport_trusted,
     capacity=8192,max_age_seconds=5.0,on_gap=lambda:self.revoke('INGRESS_FAIL_CLOSED'))
   assert self.ingress.batch_size==32
   tasks=[];self.ws=None
@@ -156,17 +194,35 @@ class Runtime:
  async def connections(self):
   delay=1
   while not self.stop.is_set():
+   recovery=getattr(self,'redis_read_recovery',None)
+   if recovery is not None:
+    await recovery.ready.wait()
+    if self.stop.is_set():return
    try:await self.connection()
-   except (SafetyStop,ValueError,TypeError,ChainFailure):raise
-   except Exception:
+   except Exception as exc:
+    from ipr.redis_read_recovery import EpochPaused,read_failure
+    if recovery is not None and (isinstance(exc,EpochPaused) or read_failure(exc) is not None):
+     await recovery.handle(exc)
+     continue
+    if isinstance(exc,(SafetyStop,ValueError,TypeError,ChainFailure)):raise
+    if recovery is not None and not recovery.ready.is_set():continue
     # Network disconnect can reconnect; durable checkpoint error cannot be suppressed.
-    self.revoke('CONNECTION_FAILED');await asyncio.to_thread(self.a.revoke,'CONNECTION_FAILED')
+    self.revoke('CONNECTION_FAILED');await self.worker(self.a.revoke,'CONNECTION_FAILED')
    await asyncio.sleep(delay);delay=min(30,delay*2)
  async def run(self):
   self.revoke('STARTING_UNTRUSTED')
   self.check_session();self.memory.check(self.sample())
-  await asyncio.to_thread(self.state.restore);self.revoke('RESTORED_UNTRUSTED')
-  await asyncio.to_thread(self.leader.require_current);await asyncio.to_thread(self.checkpoint,'RUNTIME_START');self.initialized.set()
+  recovery=getattr(self,'redis_read_recovery',None)
+  async def restore():
+   await self.worker(self.state.restore);self.revoke('RESTORED_UNTRUSTED')
+   await self.worker(self.leader.require_current)
+  if recovery is None:await restore()
+  else:await recovery.supervise(restore)
+  async def initial_checkpoint():
+   await self.worker(self.checkpoint,'RUNTIME_START')
+  if recovery is None:await initial_checkpoint()
+  else:await recovery.supervise(initial_checkpoint)
+  self.initialized.set()
   self.tasks=[asyncio.create_task(f()) for f in (self.connections,self._watch,self._renew)]
   self.tasks.append(asyncio.create_task(self.stop.wait()))
   try:

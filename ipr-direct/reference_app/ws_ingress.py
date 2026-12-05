@@ -13,6 +13,33 @@ from ingress_delay_stats import MinuteDelayStats
 
 class IngressBacklogError(RuntimeError):pass
 
+class ReadWitness:
+ def __init__(self,deadline):
+  self.lock=threading.Lock();self.reading=False;self.expired=False
+  self.timeout=None;self.late_success=None;self.deadline=deadline
+ def begin(self):
+  with self.lock:self.reading=True
+ def reject_if_expired(self):
+  with self.lock:
+   if self.late_success is not None:raise self.late_success
+   if self.expired:raise IngressBacklogError('INGRESS_BACKLOG_TIMEOUT')
+ def end(self):
+  with self.lock:self.reading=False
+ def expire_if_reading(self):
+  with self.lock:
+   if not self.reading and self.timeout is None:return False
+   self.expired=True;return True
+ def succeed(self):
+  with self.lock:
+   self.reading=False
+   if self.expired or time.monotonic()>self.deadline:
+    self.expired=True
+    from ipr.redis_read_recovery import RedisReadExpired
+    self.late_success=RedisReadExpired('REDIS_READ_SUCCEEDED_AFTER_INGRESS_DEADLINE')
+    raise self.late_success
+ def record_timeout(self,error):
+  with self.lock:self.timeout=error;self.reading=False
+
 class BoundedWSIngress:
  def __init__(self,pipeline,recovery,allowed,*,capacity=8192,max_age_seconds=5.0,on_gap=None,logger=print,ingress_diagnostics=None):
   if capacity<1 or max_age_seconds<=0:raise ValueError('INVALID_INGRESS_BOUNDS')
@@ -24,16 +51,19 @@ class BoundedWSIngress:
   self.executor=None;self._logged=False
   self._ingress_diagnostics=ingress_diagnostics
   self._worker_item=None;self._waiting_batch=None;self._last_age_diagnostic=None
+  self._read_witness=None;self._age_pending=False
   self.delay_stats=MinuteDelayStats();self._start_delay=0.;self._batch_waiting=0;self.batch_size=32;self._element_started=None
  async def begin(self):
   if self.task is not None:raise RuntimeError('INGRESS_NOT_DRAINED')
   self.q=asyncio.Queue(maxsize=self.capacity);self.failure=asyncio.get_running_loop().create_future()
   self.accepting=True;self._logged=False;self._last_age_diagnostic=None;self.executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix='ws-decision')
+  self._age_pending=False;self._read_witness=None
   self.task=asyncio.create_task(self._consume());self.watch=asyncio.create_task(self._watch_age())
  def submit(self,kind,msg,received_at):
   begin=time.monotonic();self.received[kind]+=1
   if not self.accepting:
    self.dropped[kind]+=1
+   if self._age_pending and self.failure is not None and not self.failure.done():return
    if self.failure and self.failure.done():raise self.failure.result()
    raise IngressBacklogError('INGRESS_NOT_ACCEPTING')
   # Membership only, no iteration, Redis, conversion, decision lock or per-tick thread.
@@ -67,6 +97,13 @@ class BoundedWSIngress:
     try:self.logger({'stage':'WS_INGRESS_FAIL_CLOSED','reason':str(exc) if isinstance(exc,IngressBacklogError) else type(exc).__name__,'error_type':type(exc).__name__,'utc':datetime.now(timezone.utc).isoformat()},flush=True)
     except Exception:pass
  def _work(self,item):
+  # Establish a per-item read witness before entering the decision lock.
+  # The original enqueue time remains the age origin.
+  if not self.accepting or time.monotonic()-item[3]>self.max_age:
+   return self._work_locked(item)
+  with getattr(self.p,'ingress_read',nullcontext)():
+   return self._work_locked(item)
+ def _work_locked(self,item):
   kind,msg,received_at,at=item
   # The worker may wait here; the WS reader never does. Recheck permission AFTER lock.
   with (self.p._decision_lock.operation("ingress_"+kind) if hasattr(self.p._decision_lock,"operation") else nullcontext()), self.p._decision_lock:
@@ -95,9 +132,15 @@ class BoundedWSIngress:
    if self._ingress_diagnostics is not None:
     self._waiting_batch=(batch,i+1)
     self._worker_item=(threading.get_ident(),item,t0)
-   try:ok=self._work(item);error=None
+   from ipr.redis_read_recovery import active_read
+   self._read_witness=ReadWitness(item[3]+self.max_age)
+   scope=active_read.set(self._read_witness)
+   try:
+    ok=self._work(item);error=self._read_witness.timeout or self._read_witness.late_success
+    if error is not None:ok=False
    except Exception as exc:ok=False;error=exc
    finally:
+    active_read.reset(scope)
     self._worker_item=None
     TLS.ingress=False
     probe=getattr(self.p,"contention_probe",None)
@@ -116,7 +159,13 @@ class BoundedWSIngress:
     self.inflight=first;self._batch_waiting=len(batch)-1
     if self._ingress_diagnostics is not None:self._waiting_batch=(batch,0)
     try:
-     records=await asyncio.get_running_loop().run_in_executor(self.executor,self._work_batch,batch)
+     runtime=getattr(self.p,'runtime',None)
+     if runtime is None:
+      records=await asyncio.get_running_loop().run_in_executor(self.executor,self._work_batch,batch)
+     else:
+      from ipr.redis_read_recovery import tracked_worker,EpochPaused
+      try:records=await tracked_worker(runtime,self._work_batch,batch,executor=self.executor)
+      except EpochPaused:records=[]
      for item,ok,error,start_delay,complete_delay in records:
       if ok:
        self.processed[item[0]]+=1;self.max_complete_delay=max(self.max_complete_delay,complete_delay)
@@ -128,7 +177,10 @@ class BoundedWSIngress:
        except Exception:self.p._confluence_lease_lost=True
        self._fail(error)
      for item in batch[len(records):]:self.dropped[item[0]]+=1
+     if self._age_pending and not self.failure.done():
+      self._fail(IngressBacklogError('INGRESS_BACKLOG_TIMEOUT'))
     finally:
+     self._read_witness=None
      self._waiting_batch=None
      self._batch_waiting=0;self.inflight=None
      for item in batch:self.q.task_done()
@@ -145,7 +197,14 @@ class BoundedWSIngress:
     probe=getattr(self.p,"contention_probe",None)
     if probe:probe.request("QUEUE_AGE_OVER_2_SECONDS",oldest[3])
    if oldest and time.monotonic()-oldest[3]>self.max_age:
-    self._fail(IngressBacklogError('INGRESS_BACKLOG_TIMEOUT'))
+    witness=self._read_witness
+    if witness is not None and witness.expire_if_reading():
+     # Close at the existing age limit. Only defer classifying the error.
+     self.accepting=False;self._age_pending=True
+     if self.on_gap is not None:self.on_gap()
+     try:await asyncio.wait_for(asyncio.shield(self.failure),timeout=11.)
+     except asyncio.TimeoutError:self._fail(IngressBacklogError('INGRESS_BACKLOG_TIMEOUT'))
+    else:self._fail(IngressBacklogError('INGRESS_BACKLOG_TIMEOUT'))
    elif self._ingress_diagnostics is not None and oldest and time.monotonic()-oldest[3]>2.0:
     self._observe_ingress('QUEUE_AGE_OVER_2_SECONDS',age_item=oldest)
  def _observe_ingress(self,trigger,error=None,*,age_item=None):
